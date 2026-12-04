@@ -49,6 +49,9 @@ namespace kickmsg
     /// collision fails at open instead of sharing one region.
     std::string compose_shm_name(std::string_view sanitized_namespace,
                                  std::string_view sanitized_suffix);
+
+    /// `name` with a leading '/', the form registry rows display.
+    std::string with_leading_slash(std::string name);
 }
 
 #endif

@@ -6,21 +6,10 @@ through the registry that backs `list_topics`.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 import kickmsg
 from kickmsg import diagnostics as diag
-
-
-@pytest.fixture
-def kmsg_namespace() -> str:
-    """Namespace unique to this test run; cleaned before and after."""
-    ns = f"pytest_diag_{os.getpid()}"
-    kickmsg.Registry.unlink(ns)
-    yield ns
-    kickmsg.Registry.unlink(ns)
 
 
 # ----------------------------------------------------------------------
@@ -54,6 +43,29 @@ def test_list_topics_aggregates_by_shm(kmsg_namespace, small_cfg):
     # Node destructors deregister — referenced to keep them alive above.
     del pub, sub, pub_node, sub_node
     kickmsg.unlink_shm(f"/{kmsg_namespace}_telemetry")
+
+
+def test_region_stays_listed_after_its_last_node_exits(kmsg_namespace, small_cfg):
+    shm = f"/{kmsg_namespace}_idle"
+    node = kickmsg.Node("leaver", namespace=kmsg_namespace)
+    sub = node.subscribe_or_create("idle", small_cfg)
+    del sub, node
+
+    registry = kickmsg.Registry.try_open(kmsg_namespace)
+    assert registry.snapshot() == []
+    assert [r.shm_name for r in registry.regions()] == [shm]
+
+    topics = diag.list_topics(kmsg_namespace)
+    assert [t.shm_name for t in topics] == [shm]
+    assert topics[0].producers == [] and topics[0].consumers == []
+    assert topics[0].age_seconds is not None
+
+    for region in registry.regions():
+        registry.remove_region(region.shm_name)
+        kickmsg.unlink_shm(region.shm_name)
+    assert registry.regions() == []
+    with pytest.raises(RuntimeError):
+        kickmsg.SharedRegion.open(shm)
 
 
 def test_list_topics_broadcast_is_both_role(kmsg_namespace, small_cfg):

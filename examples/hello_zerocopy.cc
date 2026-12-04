@@ -23,8 +23,6 @@ struct ImageHeader
 
 int main()
 {
-    kickmsg::SharedMemory::unlink("/demo_camera");
-
     kickmsg::channel::Config cfg;
     cfg.max_subscribers   = 4;
     cfg.sub_ring_capacity = 8;
@@ -33,6 +31,7 @@ int main()
 
     // Camera node publishes frames
     kickmsg::Node camera("camera", "demo");
+    camera.unlink_topic("frames");
     auto pub = camera.advertise("frames", cfg);
 
     // Viewer node subscribes with zero-copy
@@ -71,7 +70,7 @@ int main()
     }
     // All views destroyed here -> slots return to free pool
 
-    kickmsg::SharedMemory::unlink("/demo_camera");
+    camera.unlink_topic("frames");
     std::cout << "Done.\n";
     return 0;
 }

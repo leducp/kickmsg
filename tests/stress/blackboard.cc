@@ -9,6 +9,7 @@
 #include "common.h"
 
 #include "kickmsg/Blackboard.h"
+#include "kickmsg/Registry.h"
 
 namespace
 {
@@ -139,6 +140,7 @@ bool run_blackboard_stress()
     cfg.max_value_size = sizeof(BbValue);
 
     Blackboard::unlink(NS, NAME);
+    Registry::unlink(NS);
     auto bb = Blackboard::open_or_create(NS, NAME, cfg);
 
     g_writers_done.store(false, std::memory_order_release);
@@ -222,5 +224,6 @@ bool run_blackboard_stress()
     }
 
     Blackboard::unlink(NS, NAME);
+    Registry::unlink(NS);
     return ok;
 }

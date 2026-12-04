@@ -22,11 +22,9 @@ struct TemperatureReading
 
 int main()
 {
-    // Clean up leftovers
-    kickmsg::SharedMemory::unlink("/demo_temperature");
-
-    // Sensor node: advertises "temperature"
+    // Sensor node: advertises "temperature", after clearing leftovers
     kickmsg::Node sensor("sensor", "demo");
+    sensor.unlink_topic("temperature");
     auto pub = sensor.advertise("temperature");
 
     // Display node: subscribes to "temperature"
@@ -54,7 +52,7 @@ int main()
         std::cout << "Sensor " << r.sensor_id << ": " << r.celsius << " C\n";
     }
 
-    kickmsg::SharedMemory::unlink("/demo_temperature");
+    sensor.unlink_topic("temperature");
     std::cout << "Done.\n";
     return 0;
 }

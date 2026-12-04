@@ -1,11 +1,13 @@
 #include "kickmsg/Blackboard.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
 #include "kickmsg/Hash.h"
 #include "kickmsg/Naming.h"
+#include "kickmsg/Registry.h"
 #include "kickmsg/os/Futex.h"
 #include "kickmsg/os/Process.h"
 #include "kickmsg/os/Time.h"
@@ -364,6 +366,35 @@ namespace kickmsg
                 futex_wake_all(header->change_seq);
             }
         }
+
+        void list_in_registry(std::string const& kmsg_namespace, std::string const& name,
+                              std::string const& shm)
+        {
+            try
+            {
+                auto namespace_registry = Registry::open_or_create(kmsg_namespace);
+                if (not namespace_registry.add_region(shm, with_leading_slash(name), channel::None,
+                                                      registry::Blackboard))
+                {
+                    std::fprintf(stderr,
+                        "kickmsg: region table of the registry for namespace '%s' is full; "
+                        "blackboard '%s' will not appear in discovery\n",
+                        kmsg_namespace.c_str(), shm.c_str());
+                }
+            }
+            catch (VersionMismatch const&)
+            {
+                // Not best-effort: a namespace mixing kickmsg versions cannot work.
+                throw;
+            }
+            catch (std::exception const& e)
+            {
+                std::fprintf(stderr,
+                    "kickmsg: registry unavailable for namespace '%s': %s; "
+                    "blackboard '%s' will not appear in discovery\n",
+                    kmsg_namespace.c_str(), e.what(), shm.c_str());
+            }
+        }
     }
 
     BlackboardEntry* bb_entry_at(void* base, uint32_t idx)
@@ -577,6 +608,7 @@ namespace kickmsg
                 b.base_ = b.shm_.address();
                 b.size_ = b.shm_.size();
                 b.init_as_creator(stamped);
+                list_in_registry(kmsg_namespace, name, shm);
                 return b;
             }
         }
@@ -585,6 +617,7 @@ namespace kickmsg
         if (opened.has_value())
         {
             opened->owner_name_ = owner_name;
+            list_in_registry(kmsg_namespace, name, shm);
             return std::move(*opened);
         }
         throw std::runtime_error("Timed out waiting for blackboard init: " + shm);
@@ -618,7 +651,7 @@ namespace kickmsg
 
     void Blackboard::unlink(std::string const& kmsg_namespace, std::string const& name)
     {
-        SharedMemory::unlink(shm_name(kmsg_namespace, name));
+        Registry::unlink_region(kmsg_namespace, shm_name(kmsg_namespace, name));
     }
 
     uint32_t Blackboard::capacity() const

@@ -35,6 +35,7 @@
 
 #include "shm_cleanup.h"
 #include "kickmsg/Blackboard.h"
+#include "kickmsg/Registry.h"
 #include "kickmsg/os/Process.h"
 #include "kickmsg/os/Time.h"
 
@@ -651,6 +652,7 @@ int main()
     g_shm_name = Blackboard::shm_name(NS, NAME);
     kickmsg_test::register_cleanup_shm(g_shm_name.c_str());
     kickmsg_test::install_signal_cleanup();
+    Registry::unlink(NS);
 
     uint64_t seed = seed_fuzzer();
     std::printf("Blackboard crash test (seed %llu -- set KICKMSG_BB_SEED to replay)\n",
@@ -665,6 +667,7 @@ int main()
     all_ok = test_forked_writer_does_not_touch_the_parents_key() and all_ok;
 
     Blackboard::unlink(NS, NAME);
+    Registry::unlink(NS);
     char const* tag = "[FAIL]";
     int         code = 1;
     if (all_ok)

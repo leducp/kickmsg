@@ -16,13 +16,13 @@ import gc
 import kickmsg
 
 
-def test_broadcasthandle_pub_extracted_from_temporary(small_cfg):
+def test_broadcasthandle_pub_extracted_from_temporary(kmsg_namespace, small_cfg):
     """`pub = node.join_broadcast(...).pub` drops the handle reference
     immediately.  The chain Publisher → BroadcastHandle → Node must
     survive so the publisher can still send after the GC cycles.
     """
-    a = kickmsg.Node("a", "pytest_lt_bc")
-    b = kickmsg.Node("b", "pytest_lt_bc")
+    a = kickmsg.Node("a", kmsg_namespace)
+    b = kickmsg.Node("b", kmsg_namespace)
     try:
         pub = a.join_broadcast("events", small_cfg).pub
         sub = b.join_broadcast("events", small_cfg).sub

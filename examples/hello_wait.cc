@@ -25,9 +25,8 @@ struct Reading
 
 int main()
 {
-    kickmsg::SharedMemory::unlink("/demo_wait_temperature");
-
     Node sensor("sensor", "demo_wait");
+    sensor.unlink_topic("temperature");
 
     // Each node in the namespace derives the same wake address for this topic.
     auto backend = UdpMulticastBackend::for_topic(sensor, "temperature");
@@ -87,7 +86,7 @@ int main()
     }
 
     producer.join();
-    kickmsg::SharedMemory::unlink("/demo_wait_temperature");
+    sensor.unlink_topic("temperature");
     std::cout << "Done.\n";
     return 0;
 }

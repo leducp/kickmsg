@@ -317,6 +317,24 @@ class Participant:
 
     def __repr__(self) -> str: ...
 
+class RegionRecord:
+    @property
+    def created_at_ns(self) -> int: ...
+
+    @property
+    def channel_type(self) -> int: ...
+
+    @property
+    def kind(self) -> int: ...
+
+    @property
+    def shm_name(self) -> str: ...
+
+    @property
+    def topic_name(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
 class TopicSummary:
     @property
     def shm_name(self) -> str: ...
@@ -329,6 +347,9 @@ class TopicSummary:
 
     @property
     def kind(self) -> int: ...
+
+    @property
+    def created_at_ns(self) -> int: ...
 
     @property
     def producers(self) -> list[Participant]: ...
@@ -360,8 +381,14 @@ class Registry:
     def snapshot(self) -> list[Participant]:
         """Copy all currently Active participant entries. Does not filter by process liveness."""
 
+    def remove_region(self, shm_name: str) -> None:
+        """Drop every row listing `shm_name`. Call it before unlinking the region."""
+
+    def regions(self) -> list[RegionRecord]:
+        """Listed regions, one per shm_name, sorted by shm_name. A region stays listed until it is unlinked, even once every participant has left."""
+
     def list_topics(self) -> list[TopicSummary]:
-        """Topic-centric view: groups participants by shm_name and splits them into producer/consumer × alive/stall lanes."""
+        """Topic-centric view: groups listed regions and participants by shm_name and splits participants into producer/consumer x alive/stall lanes."""
 
     def sweep_stale(self) -> int:
         """Reclaim slots owned by processes that no longer exist. Returns the number of slots freed."""

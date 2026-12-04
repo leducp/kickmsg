@@ -44,7 +44,7 @@ namespace kickmsg
         Node(std::string const& name, std::string const& kmsg_namespace = "kickmsg");
 
         /// Deregisters every participant entry this Node holds in the
-        /// namespace's registry.
+        /// namespace's registry.  The regions stay listed until unlinked.
         ~Node();
 
         // Explicit non-copyable / move-only.  Node already holds SharedRegion
@@ -131,11 +131,12 @@ namespace kickmsg
 
         // --- Unlink helpers -----------------------------------------------
         //
-        // Thin wrappers that call SharedMemory::unlink() with the same name
-        // formatting used by advertise / subscribe / join_broadcast /
-        // create_mailbox.  Safe to call whether or not this node currently
-        // holds a region for that name -- unlink is a filesystem-level
-        // operation on the SHM entry, independent of in-process handles.
+        // Drop the region's registry row, then SharedMemory::unlink() it, with
+        // the same name formatting used by advertise / subscribe /
+        // join_broadcast / create_mailbox.  Safe to call whether or not this
+        // node currently holds a region for that name -- unlink is a
+        // filesystem-level operation on the SHM entry, independent of
+        // in-process handles.
 
         void unlink_topic(char const* topic) const;
         void unlink_broadcast(char const* channel) const;
@@ -232,6 +233,7 @@ namespace kickmsg
         std::optional<Registry> registry_;
         bool registry_disabled_ = false;  ///< latched on first registry failure
         bool registry_full_warned_ = false;  ///< latched after first INVALID_SLOT log
+        bool region_table_full_warned_ = false;
     };
 }
 

@@ -68,7 +68,8 @@ static void chat_node(char const* name, char const* message,
 
 int main()
 {
-    kickmsg::SharedMemory::unlink("/demo_broadcast_chat");
+    kickmsg::Node cleanup("cleanup", "demo");
+    cleanup.unlink_broadcast("chat");
 
     // Pre-create the channel so all nodes can join without racing create_or_open
     kickmsg::channel::Config cfg;
@@ -94,7 +95,7 @@ int main()
         t.join();
     }
 
-    kickmsg::SharedMemory::unlink("/demo_broadcast_chat");
+    cleanup.unlink_broadcast("chat");
     std::cout << "Done.\n";
     return 0;
 }
