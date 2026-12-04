@@ -89,6 +89,7 @@ add_library(kickmsg STATIC
     src/Subscriber.cc
     src/Waker.cc
     src/WaitAny.cc
+    src/WaitSet.cc
     src/Region.cc
     src/Registry.cc
     src/Blackboard.cc
