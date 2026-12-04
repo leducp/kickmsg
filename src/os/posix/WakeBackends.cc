@@ -176,6 +176,16 @@ namespace kickmsg
         }
     }
 
+    void WaitSet::remove_native(int fd)
+    {
+        auto position = std::find(fds_.begin(), fds_.end(), fd);
+        if (position != fds_.end())
+        {
+            *position = fds_.back();
+            fds_.pop_back();
+        }
+    }
+
     bool WaitSet::wait(nanoseconds timeout) const
     {
         if (fds_.empty())

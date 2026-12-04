@@ -38,6 +38,14 @@ namespace kickmsg
         /// to grep for.
         void add_native(int fd);
 
+        /// Stop waiting on what `source` blocks on. Ignores a source that is not in the
+        /// set. Remove before closing the descriptor: the next one opened may reuse its
+        /// number, and the set would then wait on the wrong source.
+        void remove(Waitable auto const& source) { remove_native(wait_descriptor(source)); }
+
+        /// The bare-descriptor form of remove(), as add_native() is for add().
+        void remove_native(int fd);
+
         void        clear() noexcept { fds_.clear(); }
         std::size_t size() const noexcept { return fds_.size(); }
         bool        empty() const noexcept { return fds_.empty(); }

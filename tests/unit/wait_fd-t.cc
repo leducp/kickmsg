@@ -255,6 +255,24 @@ TEST(WaitSetTest, AnEmptySetDoesNotBlock)
     EXPECT_LT(kickmsg::elapsed_time(start), 100ms);
 }
 
+TEST(WaitSetTest, RemovingASourceNotInTheSetChangesNothing)
+{
+    WaitSet set;
+    set.add(foreign::Source{7});
+    set.add(foreign::Source{8});
+
+    set.remove(foreign::Source{9});
+    set.remove(foreign::Absent{});
+    EXPECT_EQ(2u, set.size());
+
+    set.remove(foreign::Source{8});
+    set.remove(foreign::Source{8});
+    EXPECT_EQ(1u, set.size());
+
+    set.remove_native(7);
+    EXPECT_TRUE(set.empty());
+}
+
 TEST_F(WaitFdTest, AGenericWaiterFindsTheDescriptorThroughAdl)
 {
     auto region = SharedRegion::create(SHM_NAME, channel::PubSub, bare_cfg());
@@ -279,6 +297,28 @@ TEST_F(WaitFdTest, AGenericWaiterFindsTheDescriptorThroughAdl)
     set.add(sub);
     set.add(foreign::Source{fd + 1});
     EXPECT_EQ(2u, set.size());
+}
+
+TEST_F(WaitFdTest, ARemovedSourceNoLongerWakesTheSet)
+{
+    ASSERT_TRUE(waker.valid());
+    ASSERT_TRUE(other_waker.valid());
+
+    // Two sources, so the set stays non-empty and a false wait means it really waited.
+    // The removed one is the second, so erasing the first member regardless would fail.
+    WaitSet set;
+    set.add(other_waker);
+    set.add(waker);
+    set.remove(waker);
+    ASSERT_EQ(1u, set.size());
+
+    backend.signal();
+    ASSERT_TRUE(readable(wait_descriptor(waker), 2s));
+    EXPECT_FALSE(set.wait(50ms));
+
+    set.add(waker);
+    EXPECT_TRUE(set.wait(2s));
+    waker.drain();
 }
 
 TEST_F(WaitFdTest, ArmMarksTheRingAsCarrierArmed)
