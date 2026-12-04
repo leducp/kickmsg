@@ -33,6 +33,19 @@ def shm_name(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture
+def kmsg_namespace() -> str:
+    """Namespace unique to this test run, its registry removed before and after.
+
+    A registry left by another kickmsg build would fail every Node with a version
+    mismatch.
+    """
+    ns = f"pytest_ns_{os.getpid()}"
+    kickmsg.Registry.unlink(ns)
+    yield ns
+    kickmsg.Registry.unlink(ns)
+
+
+@pytest.fixture
 def small_cfg() -> kickmsg.Config:
     cfg = kickmsg.Config()
     cfg.max_subscribers = 4

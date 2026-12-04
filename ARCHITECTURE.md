@@ -1764,14 +1764,24 @@ instead of silently sharing the region.  Not part of `config_hash`.
 Kickmsg's core IPC path is decentralized: no broker, no daemon, no
 central registry.  Channels are plain shared-memory regions that
 producers and consumers find by name.  That works well until an
-operator asks *"what's running on this box?"* — which is the job of
-the **participant registry**.
+operator asks *"what's running on this box?"* or *"what does this
+namespace hold?"* -- which is the job of the **registry**.
 
 ### What it is
 
 A single dedicated shared-memory region per namespace, at
-`/{namespace}_registry`, holding a fixed-size array of participant
-entries.  Each entry records one `(Node, channel, role)` membership.
+`/{namespace}_registry`, holding two fixed-size arrays of `capacity`
+rows each: participant entries, then region entries.
+
+```
+RegistryHeader (64 B) | ParticipantEntry[capacity] | RegionEntry[capacity]
+```
+
+A participant entry records one `(Node, channel, role)` membership and
+lives as long as that membership.  A region entry records one region of
+the namespace and lives until the region is unlinked (see Region rows).
+The rest of this section describes participant entries unless it says
+otherwise.
 Every field a snapshot reads is atomic -- scalars as `std::atomic<T>`,
 names as NUL-padded `std::atomic<uint64_t>` words moved only with
 `store_words()` / `load_words()` -- so the seqlock overlap between a
@@ -1798,6 +1808,74 @@ A `Node` lazily opens-or-creates the registry on its first
 `open_mailbox` call, scans for the first `Free` slot, CAS-claims it
 (`Free → Claiming`), writes the fields, then release-stores
 `Active`.  The `Node`'s destructor deregisters every slot it claimed.
+On its first attach to a region, the `Node` also lists the region with
+`add_region`; the destructor leaves that row alone.
+`Blackboard::open_or_create` lists its board the same way, with or
+without a `Node`, so a board opened directly is still found by a
+cleanup.  A registry from another build makes it throw
+`VersionMismatch`, as it does a `Node`; any other registry failure
+only warns.
+
+### Region rows
+
+Regions outlive their producers by design, so a registry that only knew
+participants would forget a region once its last `Node` exited cleanly.
+On macOS, where segments cannot be enumerated, the region would then be
+unreachable short of guessing its name.  Region rows close that gap:
+`Registry::regions()` lists every region of the namespace whether or
+not anyone is attached, and `list_topics()` includes idle regions with
+empty participant lists.  A namespace cleanup unlinks every
+`regions()` name, then `Registry::unlink(namespace)`.
+
+`RegionEntry` holds `state`, `generation`, `channel_type`,
+`kind`, `created_at_ns`, `shm_name` and `topic_name`, with the same
+atomic-word name storage and the same state machine and seqlock parity
+as a participant entry.  It has no owner: no pid, nothing for
+`sweep_stale` to reclaim.
+
+- **`add_region`** scans for a settled Active row with the same stored
+  name, comparing the name words in place, and returns if one exists.  Otherwise it claims a Free row,
+  writes it, publishes Active, then settles the generation.
+- **Twin pruning.**  Racing first attaches all miss in the scan and each
+  claim a row.  After publishing, each caller issues a seq_cst fence and
+  rescans: it keeps the lowest-index row with that name and retires
+  every other one, its own included.  Of any two racers, the fences make
+  at least one see the other's settled row, and that one retires the
+  higher row, so only the lowest survives.  The caller retires its own
+  row with the generation it stored, never a reloaded one: a racer may
+  already have retired that row and a claimant reused it.  A caller
+  killed between
+  publishing and pruning can leave a duplicate; `regions()` merges rows
+  by name and `remove_region` drops them all.
+- **`remove_region`** retires every settled Active row with the name:
+  CAS the generation it read even -> odd (fails if the row was retired or
+  reused since), store Reclaiming, release fence, settle, then publish
+  Free last.  The fence keeps a reader from seeing the settled generation
+  with the row still Active; it would then hand a later remover a
+  generation that matches the row once Free, and that remover would
+  retire a row a claimant may be taking.  Pruning and `sweep_stale` use
+  the same retirement (`retire_row`); registration and `add_region` the
+  same claim (`claim_row`).
+- **Unlink order.**  `Node::unlink_*`, `Blackboard::unlink` and
+  `Registry::unlink_region` remove the rows *before* unlinking the
+  segment.  On POSIX, an attach racing the unlink can then leave only a
+  row naming a missing region, which a cleanup unlinks harmlessly, never
+  a live region without a row.  On Windows the unlink is a no-op and a
+  segment lives until its last handle closes, so an unlink drops the row
+  of a region that may still be mapped; there, handles, not unlinks,
+  clean a namespace.  The registry step is best-effort: an unusable
+  registry (e.g. a version mismatch) does not stop the segment unlink.
+- **Stale rows.**  A row outlives its region when the region is
+  unlinked outside the registry (`SharedMemory::unlink`,
+  `SharedRegion::unlink`, `rm /dev/shm/...`), or on Windows once its
+  last handle closes.  `Registry::remove_region` drops such a row; the
+  next creator of that name otherwise finds it already there.  Nothing
+  reclaims stale rows automatically: a sweep that drops rows whose
+  segment no longer opens would race a creator re-creating it.
+
+A crash mid-add or mid-remove strands the row in Claiming or
+Reclaiming, as for participant entries: the slot is lost until the
+registry is replaced.
 
 ### Seqlock parity
 
@@ -1895,25 +1973,30 @@ PID-alone.
 
 ### Sizing
 
-Default capacity is 4096 slots × 512 B = 2 MB per namespace.  A robot
-telemetry Node typically holds a few hundred topics; the registry is
-sized for an order of magnitude of headroom above that.  Exhaustion
-is non-fatal: `register_participant` returns `INVALID_SLOT` and the
-Node continues to work without a discovery row — registration is a
+Default capacity is 4096 rows per table: 4096 x (512 B + 448 B) =
+3.75 MiB per namespace.  A robot telemetry Node typically holds a few
+hundred topics; the registry is sized for an order of magnitude of
+headroom above that.  Exhaustion is non-fatal: `register_participant`
+returns `INVALID_SLOT`, `add_region` returns false, and the Node
+continues to work without a discovery row -- registration is a
 diagnostic nicety, not a correctness dependency.
 
 ### Implicit invariants
 
 Registry invariants:
 
-- **Field order is ABI.**  `sizeof(ParticipantEntry) == 512` and
-  `offsetof(…, _padding) == 368` are statically asserted; any field
-  reorder or resize must update the padding and bump `registry::VERSION`.
+- **Field order is ABI.**  Any field reorder or resize of an entry
+  must bump `registry::VERSION`.
   So must a protocol change on an unchanged layout: version 4 kept every
   offset but made the generation parity-based (odd = held), which a
   version-3 writer would violate. Version 5 also kept every offset but
   moves names as atomic words; a version-4 peer's plain `memcpy` would
-  race them again.
+  race them again. Version 6 appends the `RegionEntry` table; a
+  version-5 peer would size the segment without it and never maintain
+  region rows. It also widens `shm_name` from 128 to 264 bytes, taken
+  from the padding, so every name `compose_shm_name` accepts (256 chars
+  on Linux, 260 on Windows) is stored whole and can be unlinked from a
+  listing.
 - **A version mismatch is fatal.**  Opening a registry stamped with
   another `registry::VERSION` throws `VersionMismatch`; there is no
   migration and no fallback. The shm name is unversioned on purpose, so
@@ -2048,7 +2131,7 @@ board be created at exactly the documented maximum and then fail every
 subsequent open.
 
 Defaults are 256 keys and a 1008 B value, about 608 KB per board --
-comfortably under the registry's 2 MB per namespace.
+comfortably under the registry's 3.75 MiB per namespace.
 
 ### Key state machine
 

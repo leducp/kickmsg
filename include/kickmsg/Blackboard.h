@@ -253,6 +253,8 @@ namespace kickmsg
         Blackboard& operator=(Blackboard&& other) noexcept;
 
         /// `owner_name` labels every key this board declares, for diagnostics.
+        /// Lists the board in the namespace's registry; throws VersionMismatch on a
+        /// registry from another kickmsg build.
         static Blackboard open_or_create(std::string const& kmsg_namespace,
                                          std::string const& name,
                                          blackboard::Config const& cfg = {},
@@ -264,6 +266,7 @@ namespace kickmsg
         static std::optional<Blackboard> try_open(std::string const& kmsg_namespace,
                                                   std::string const& name);
 
+        /// Drops the board's registry row, then unlinks its segment.
         static void unlink(std::string const& kmsg_namespace, std::string const& name);
 
         static std::string shm_name(std::string const& kmsg_namespace,

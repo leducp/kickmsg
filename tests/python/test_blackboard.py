@@ -19,6 +19,14 @@ from kickmsg import diagnostics as diag
 NS = "pytest_bb"
 
 
+@pytest.fixture(autouse=True)
+def fresh_registry():
+    """Every board is listed in NS's registry; remove it before and after."""
+    kickmsg.Registry.unlink(NS)
+    yield
+    kickmsg.Registry.unlink(NS)
+
+
 @pytest.fixture
 def board(request):
     """A blackboard named after the test, unlinked before and after."""
@@ -92,16 +100,16 @@ def test_wait_releases_the_gil(board):
     assert ticked >= 5
 
 
-def test_node_blackboard_is_idempotent_and_registers():
-    node = kickmsg.Node("bbnode", "pytest_bbnode")
+def test_node_blackboard_is_idempotent_and_registers(kmsg_namespace):
+    node = kickmsg.Node("bbnode", kmsg_namespace)
     try:
         a = node.blackboard("state")
         b = node.blackboard("state")
         # Not the literal path: macOS hashes shm names to fit PSHMNAMLEN.
-        expected = kickmsg.Blackboard.shm_name("pytest_bbnode", "state")
+        expected = kickmsg.Blackboard.shm_name(kmsg_namespace, "state")
         assert a.name == b.name == expected
 
-        topics = diag.list_topics("pytest_bbnode")
+        topics = diag.list_topics(kmsg_namespace)
         rows = [t for t in topics if t.shm_name == expected]
         assert len(rows) == 1
         assert rows[0].kind == "blackboard"
@@ -111,7 +119,6 @@ def test_node_blackboard_is_idempotent_and_registers():
         assert rows[0].schema_name is None
     finally:
         node.unlink_blackboard("state")
-        kickmsg.Registry.unlink("pytest_bbnode")
 
 
 def test_diagnostics_snapshot(board):
@@ -210,12 +217,11 @@ def test_cli_reports_absent_board(capsys):
     assert cli.main(["blackboard-watch", "ghost", "-n", NS]) == 1
 
 
-def test_node_blackboard_cache_does_not_alias_sanitized_names():
-    node = kickmsg.Node("bbnode", "pytest_bbalias")
+def test_node_blackboard_cache_does_not_alias_sanitized_names(kmsg_namespace):
+    node = kickmsg.Node("bbnode", kmsg_namespace)
     try:
         node.blackboard("a:b")
         with pytest.raises(RuntimeError):
             node.blackboard("a b")
     finally:
         node.unlink_blackboard("a:b")
-        kickmsg.Registry.unlink("pytest_bbalias")

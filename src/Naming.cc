@@ -95,4 +95,13 @@ namespace kickmsg
         return out;
 #endif
     }
+
+    std::string with_leading_slash(std::string name)
+    {
+        if (name.empty() or name.front() != '/')
+        {
+            name.insert(name.begin(), '/');
+        }
+        return name;
+    }
 }

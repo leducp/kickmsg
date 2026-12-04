@@ -519,6 +519,7 @@ TEST_F(WaitFdTest, EveryPublisherFactoryCarriesABackend)
         node.unlink_broadcast("factory_bcast");
         node.unlink_mailbox("factory_box");
         node.unlink_mailbox("factory_box_or");
+        Registry::unlink("wake_ns");
     };
     scrub();
 

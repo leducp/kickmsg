@@ -487,14 +487,14 @@ def list_topics(kmsg_namespace: str = "kickmsg") -> list[TopicSummary]:
                 # skip schema enrichment, keep the row.
                 pass
 
-        # Topic age = now - earliest participant registration.
+        # Topic age = now - earliest of the region listing and participant registrations.
         all_parts = (list(native_t.producers) + list(native_t.consumers)
                    + list(native_t.stall_producers) + list(native_t.stall_consumers))
+        stamps = [p.created_at_ns for p in all_parts] + [native_t.created_at_ns]
+        stamps = [ns for ns in stamps if ns > 0]
         age_seconds = None
-        if all_parts:
-            earliest_ns = min(p.created_at_ns for p in all_parts)
-            if earliest_ns > 0:
-                age_seconds = max(0.0, (now_ns - earliest_ns) / 1e9)
+        if stamps:
+            age_seconds = max(0.0, (now_ns - min(stamps)) / 1e9)
 
         out.append(TopicSummary(
             topic_name=native_t.topic_name,

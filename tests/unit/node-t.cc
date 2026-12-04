@@ -8,12 +8,25 @@
 class NodeTest : public ::testing::Test
 {
 protected:
+    // A registry left by another kickmsg build fails every Node with a version mismatch.
+    void SetUp() override
+    {
+        unlink_registries();
+    }
+
     void TearDown() override
     {
         for (auto const& name : shm_names_)
         {
             kickmsg::SharedMemory::unlink(name);
         }
+        unlink_registries();
+    }
+
+    static void unlink_registries()
+    {
+        kickmsg::Registry::unlink("test");
+        kickmsg::Registry::unlink("/test/ns");
     }
 
     /// Unlinked up front too, so a region left by a crashed run cannot leak in.

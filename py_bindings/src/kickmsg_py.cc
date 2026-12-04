@@ -510,11 +510,24 @@ namespace kickmsg
                        ", role=" + role_name + ")";
             });
 
+        nb::class_<RegionRecord>(m, "RegionRecord")
+            .def_ro("created_at_ns", &RegionRecord::created_at_ns)
+            .def_ro("channel_type",  &RegionRecord::channel_type)
+            .def_ro("kind",          &RegionRecord::kind)
+            .def_ro("shm_name",      &RegionRecord::shm_name)
+            .def_ro("topic_name",    &RegionRecord::topic_name)
+            .def("__repr__", [](RegionRecord const& r)
+            {
+                return std::string{"RegionRecord(topic='"} + r.topic_name +
+                       "', shm='" + r.shm_name + "')";
+            });
+
         nb::class_<TopicSummary>(m, "TopicSummary")
             .def_ro("shm_name",        &TopicSummary::shm_name)
             .def_ro("topic_name",      &TopicSummary::topic_name)
             .def_ro("channel_type",    &TopicSummary::channel_type)
             .def_ro("kind",            &TopicSummary::kind)
+            .def_ro("created_at_ns",   &TopicSummary::created_at_ns)
             .def_ro("producers",       &TopicSummary::producers)
             .def_ro("consumers",       &TopicSummary::consumers)
             .def_ro("stall_producers", &TopicSummary::stall_producers)
@@ -542,9 +555,17 @@ namespace kickmsg
             .def("snapshot", &Registry::snapshot,
                  "Copy all currently Active participant entries.  Does not "
                  "filter by process liveness.")
+            .def("remove_region", &Registry::remove_region, "shm_name"_a,
+                 "Drop every row listing `shm_name`.  Call it before unlinking the "
+                 "region.")
+            .def("regions", &Registry::regions,
+                 "Listed regions, one per shm_name, sorted by shm_name.  A "
+                 "region stays listed until it is unlinked, even once every "
+                 "participant has left.")
             .def("list_topics", &Registry::list_topics,
-                 "Topic-centric view: groups participants by shm_name and "
-                 "splits them into producer/consumer × alive/stall lanes.")
+                 "Topic-centric view: groups listed regions and participants by "
+                 "shm_name and splits participants into producer/consumer x "
+                 "alive/stall lanes.")
             .def("sweep_stale", &Registry::sweep_stale,
                  "Reclaim slots owned by processes that no longer exist.  "
                  "Returns the number of slots freed.")
@@ -1076,7 +1097,7 @@ namespace kickmsg
             .def("unlink_topic",     &Node::unlink_topic,     "topic"_a)
             .def("unlink_broadcast", &Node::unlink_broadcast, "channel"_a)
             .def("unlink_mailbox",
-                [](Node const& n, char const* tag,
+                [](Node& n, char const* tag,
                    std::optional<std::string> const& owner_node)
                 {
                     if (owner_node.has_value())

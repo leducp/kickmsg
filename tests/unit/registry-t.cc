@@ -841,6 +841,7 @@ TEST_F(RegistryTest, WalksUseTheCapacityValidatedAtOpen)
         "/shm", "/topic", kickmsg::channel::PubSub, kickmsg::registry::Pubsub,
         kickmsg::registry::Publisher, "node");
     ASSERT_NE(slot, kickmsg::INVALID_SLOT);
+    ASSERT_TRUE(reg.add_region("/shm", "/topic", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
 
     // A peer rewrites the capacity after open.
     kickmsg::SharedMemory raw;
@@ -852,6 +853,9 @@ TEST_F(RegistryTest, WalksUseTheCapacityValidatedAtOpen)
     EXPECT_EQ(reg.snapshot().size(), 1u);
     EXPECT_EQ(reg.list_topics().size(), 1u);
     EXPECT_EQ(reg.sweep_stale(), 0u);
+    EXPECT_EQ(reg.regions().size(), 1u);
+    EXPECT_TRUE(reg.add_region("/other", "/other", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    reg.remove_region("/other");
     reg.deregister(UINT32_MAX - 1);
     reg.deregister(slot);
     EXPECT_TRUE(reg.snapshot().empty());
@@ -1020,7 +1024,7 @@ TEST_F(RegistryTest, SnapshotNeverReturnsTornNamesDuringRowReuse)
                 fill = 'b';
             }
             uint32_t slot = reg.register_participant(
-                "/" + std::string(126, fill), "/" + std::string(126, fill),
+                "/" + std::string(262, fill), "/" + std::string(126, fill),
                 kickmsg::channel::PubSub, kickmsg::registry::Pubsub,
                 kickmsg::registry::Publisher, std::string(63, fill));
             // Hold the row long enough for snapshots to land both inside and across it.
@@ -1049,7 +1053,7 @@ TEST_F(RegistryTest, SnapshotNeverReturnsTornNamesDuringRowReuse)
             {
                 fill = p.node_name[0];
             }
-            if (p.shm_name.size() != 127 or p.topic_name.size() != 127 or p.node_name.size() != 63
+            if (p.shm_name.size() != 263 or p.topic_name.size() != 127 or p.node_name.size() != 63
                 or not uniform(p.shm_name, 1, fill) or not uniform(p.topic_name, 1, fill)
                 or not uniform(p.node_name, 0, fill))
             {
@@ -1061,4 +1065,318 @@ TEST_F(RegistryTest, SnapshotNeverReturnsTornNamesDuringRowReuse)
 
     EXPECT_EQ(torn.load(std::memory_order_relaxed), 0);
     EXPECT_GT(seen.load(std::memory_order_relaxed), 0) << "no snapshot observed a row: the test proves nothing";
+}
+
+// Region rows: a region stays listed from its first attach until it is unlinked.
+
+namespace
+{
+    kickmsg::RegionEntry* region_rows(kickmsg::SharedMemory& raw, uint32_t capacity)
+    {
+        auto* participants = reinterpret_cast<kickmsg::ParticipantEntry*>(
+            static_cast<uint8_t*>(raw.address()) + sizeof(kickmsg::RegistryHeader));
+        return reinterpret_cast<kickmsg::RegionEntry*>(participants + capacity);
+    }
+
+    uint32_t active_region_rows(kickmsg::RegionEntry const* rows, uint32_t capacity)
+    {
+        uint32_t active = 0;
+        for (uint32_t i = 0; i < capacity; ++i)
+        {
+            if (rows[i].state.load(std::memory_order_acquire) == kickmsg::registry::Active)
+            {
+                ++active;
+            }
+        }
+        return active;
+    }
+}
+
+TEST_F(RegistryTest, ARegionStaysListedAfterItsLastNodeExitsUntilUnlinked)
+{
+    kickmsg::channel::Config cfg;
+    cfg.max_subscribers   = 2;
+    cfg.sub_ring_capacity = 4;
+    cfg.pool_size         = 8;
+    cfg.max_payload_size  = 32;
+
+    std::string board_shm = kickmsg::Blackboard::shm_name(KMSG_NAMESPACE, "board");
+    track(topic_shm("idle"));
+    track(board_shm);
+    // Held open: a Windows mapping is destroyed with its last handle.
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE);
+    {
+        kickmsg::Node node("leaver", KMSG_NAMESPACE);
+        auto sub = node.subscribe_or_create("idle", cfg);
+        node.blackboard("board");
+    }
+
+    EXPECT_TRUE(reg.snapshot().empty());
+
+    auto listed = reg.regions();
+    ASSERT_EQ(listed.size(), 2u);
+    std::unordered_set<std::string> names{listed[0].shm_name, listed[1].shm_name};
+    EXPECT_TRUE(names.count(topic_shm("idle")));
+    EXPECT_TRUE(names.count(board_shm));
+    for (auto const& region : listed)
+    {
+        EXPECT_NE(region.created_at_ns, 0u);
+        if (region.shm_name == board_shm)
+        {
+            EXPECT_EQ(region.kind, kickmsg::registry::Blackboard);
+            EXPECT_EQ(region.topic_name, "/board");
+        }
+        else
+        {
+            EXPECT_EQ(region.kind, kickmsg::registry::Pubsub);
+            EXPECT_EQ(region.channel_type, kickmsg::channel::PubSub);
+            EXPECT_EQ(region.topic_name, "/idle");
+        }
+    }
+
+    auto topics = reg.list_topics();
+    ASSERT_EQ(topics.size(), 2u);
+    for (auto const& topic : topics)
+    {
+        EXPECT_TRUE(topic.producers.empty());
+        EXPECT_TRUE(topic.consumers.empty());
+        EXPECT_NE(topic.created_at_ns, 0u);
+    }
+
+    kickmsg::Node cleaner("cleaner", KMSG_NAMESPACE);
+    cleaner.unlink_topic("idle");
+    kickmsg::Blackboard::unlink(KMSG_NAMESPACE, "board");
+    EXPECT_TRUE(reg.regions().empty());
+    kickmsg::SharedMemory probe;
+    EXPECT_FALSE(probe.try_open(topic_shm("idle")));
+    EXPECT_FALSE(probe.try_open(board_shm));
+}
+
+TEST_F(RegistryTest, UnlinkFromANodeHoldingTheRegistryDropsTheRow)
+{
+    kickmsg::channel::Config cfg;
+    cfg.max_subscribers   = 2;
+    cfg.sub_ring_capacity = 4;
+    cfg.pool_size         = 8;
+    cfg.max_payload_size  = 32;
+
+    track(topic_shm("kept"));
+    track(topic_shm("dropped"));
+    kickmsg::Node node("holder", KMSG_NAMESPACE);
+    auto kept    = node.advertise("kept", cfg);
+    auto dropped = node.advertise("dropped", cfg);
+
+    node.unlink_topic("dropped");
+    auto listed = kickmsg::Registry::open_or_create(KMSG_NAMESPACE).regions();
+    ASSERT_EQ(listed.size(), 1u);
+    EXPECT_EQ(listed[0].shm_name, topic_shm("kept"));
+}
+
+TEST_F(RegistryTest, AddRegionIsIdempotentAndRemoveRegionDropsOnlyThatName)
+{
+    constexpr uint32_t CAP = 4;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+    kickmsg::SharedMemory raw;
+    raw.open(registry_shm());
+    auto* rows = region_rows(raw, CAP);
+
+    // Longer than a row holds: matched in its stored, truncated form.
+    std::string long_name = "/" + std::string(300, 'l');
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT_TRUE(reg.add_region("/kept", "/kept", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+        EXPECT_TRUE(reg.add_region(long_name, "/long", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    }
+    EXPECT_EQ(active_region_rows(rows, CAP), 2u);
+
+    reg.remove_region(long_name);
+    auto listed = reg.regions();
+    ASSERT_EQ(listed.size(), 1u);
+    EXPECT_EQ(listed[0].shm_name, "/kept");
+    EXPECT_EQ(active_region_rows(rows, CAP), 1u);
+
+    reg.remove_region("/absent");
+    EXPECT_EQ(reg.regions().size(), 1u);
+}
+
+TEST_F(RegistryTest, AFullRegionTableRefusesANewRegionUntilOneIsRemoved)
+{
+    constexpr uint32_t CAP = 2;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+
+    EXPECT_TRUE(reg.add_region("/r0", "/r0", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    EXPECT_TRUE(reg.add_region("/r1", "/r1", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    EXPECT_FALSE(reg.add_region("/r2", "/r2", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    EXPECT_TRUE(reg.add_region("/r1", "/r1", kickmsg::channel::PubSub, kickmsg::registry::Pubsub))
+        << "a region already listed must not need a free row";
+
+    reg.remove_region("/r0");
+    EXPECT_TRUE(reg.add_region("/r2", "/r2", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    auto listed = reg.regions();
+    ASSERT_EQ(listed.size(), 2u);
+    EXPECT_EQ(listed[0].shm_name, "/r1");
+    EXPECT_EQ(listed[1].shm_name, "/r2");
+}
+
+TEST_F(RegistryTest, RacingFirstAttachesKeepASingleRow)
+{
+    constexpr uint32_t CAP     = 64;
+    constexpr int      THREADS = 8;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+    kickmsg::SharedMemory raw;
+    raw.open(registry_shm());
+    auto* rows = region_rows(raw, CAP);
+
+    for (int round = 0; round < 50; ++round)
+    {
+        std::atomic<bool> go{false};
+        std::vector<std::thread> attachers;
+        for (int t = 0; t < THREADS; ++t)
+        {
+            attachers.emplace_back([&]()
+            {
+                while (not go.load(std::memory_order_acquire))
+                {
+                }
+                EXPECT_TRUE(reg.add_region("/raced", "/raced", kickmsg::channel::PubSub,
+                                           kickmsg::registry::Pubsub));
+            });
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& attacher : attachers)
+        {
+            attacher.join();
+        }
+
+        ASSERT_EQ(active_region_rows(rows, CAP), 1u) << "round " << round;
+        ASSERT_EQ(reg.regions().size(), 1u);
+        reg.remove_region("/raced");
+        ASSERT_EQ(active_region_rows(rows, CAP), 0u);
+    }
+}
+
+// A caller killed between publishing its row and pruning twins leaves a duplicate.
+TEST_F(RegistryTest, RemoveRegionDropsADuplicateRowLeftByACrash)
+{
+    constexpr uint32_t CAP = 4;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+    kickmsg::SharedMemory raw;
+    raw.open(registry_shm());
+    auto* rows = region_rows(raw, CAP);
+
+    ASSERT_TRUE(reg.add_region("/twin", "/twin", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    for (std::size_t w = 0; w < std::size(rows[0].shm_name); ++w)
+    {
+        rows[2].shm_name[w].store(rows[0].shm_name[w].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        rows[2].topic_name[w].store(rows[0].topic_name[w].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    rows[2].state.store(kickmsg::registry::Active, std::memory_order_release);
+    ASSERT_EQ(active_region_rows(rows, CAP), 2u);
+
+    EXPECT_EQ(reg.regions().size(), 1u);
+    reg.remove_region("/twin");
+    EXPECT_TRUE(reg.regions().empty());
+    EXPECT_EQ(active_region_rows(rows, CAP), 0u);
+}
+
+// A row held odd belongs to a writer or remover: it is neither listed nor removed under it.
+TEST_F(RegistryTest, RemoveRegionLeavesAHeldRowAlone)
+{
+    constexpr uint32_t CAP = 1;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+    kickmsg::SharedMemory raw;
+    raw.open(registry_shm());
+    auto* rows = region_rows(raw, CAP);
+
+    ASSERT_TRUE(reg.add_region("/held", "/held", kickmsg::channel::PubSub, kickmsg::registry::Pubsub));
+    uint32_t settled = rows[0].generation.load(std::memory_order_acquire);
+    rows[0].generation.store(settled + 1, std::memory_order_release);
+
+    EXPECT_TRUE(reg.regions().empty());
+    reg.remove_region("/held");
+    EXPECT_EQ(rows[0].state.load(std::memory_order_acquire), kickmsg::registry::Active);
+    EXPECT_EQ(rows[0].generation.load(std::memory_order_acquire), settled + 1);
+
+    rows[0].generation.store(settled, std::memory_order_release);
+    ASSERT_EQ(reg.regions().size(), 1u);
+    reg.remove_region("/held");
+    EXPECT_TRUE(reg.regions().empty());
+    EXPECT_EQ(rows[0].state.load(std::memory_order_acquire), kickmsg::registry::Free);
+    EXPECT_EQ(rows[0].generation.load(std::memory_order_acquire), settled + 2);
+}
+
+TEST_F(RegistryTest, ConcurrentRegionChurnNeverYieldsATornRow)
+{
+    constexpr uint32_t CAP = 1;
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE, CAP);
+
+    std::string a_shm = "/" + std::string(262, 'a');
+    std::string b_shm = "/" + std::string(262, 'b');
+    std::string a_topic = "/" + std::string(126, 'a');
+    std::string b_topic = "/" + std::string(126, 'b');
+
+    std::atomic<bool> done{false};
+    std::thread writer([&]()
+    {
+        for (int i = 0; i < 20000; ++i)
+        {
+            reg.add_region(a_shm, a_topic, kickmsg::channel::PubSub, kickmsg::registry::Pubsub);
+            reg.remove_region(a_shm);
+            reg.add_region(b_shm, b_topic, kickmsg::channel::Broadcast, kickmsg::registry::Broadcast);
+            reg.remove_region(b_shm);
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    int seen = 0;
+    int torn = 0;
+    while (not done.load(std::memory_order_acquire))
+    {
+        for (auto const& region : reg.regions())
+        {
+            ++seen;
+            bool is_a = (region.shm_name == a_shm and region.topic_name == a_topic
+                         and region.kind == kickmsg::registry::Pubsub);
+            bool is_b = (region.shm_name == b_shm and region.topic_name == b_topic
+                         and region.kind == kickmsg::registry::Broadcast);
+            if (not is_a and not is_b)
+            {
+                ++torn;
+            }
+        }
+    }
+    writer.join();
+
+    EXPECT_EQ(torn, 0);
+    EXPECT_GT(seen, 0) << "no listing observed a row: the test proves nothing";
+}
+
+TEST_F(RegistryTest, ALongRegionNameIsListedWholeAndCanBeUnlinkedFromTheListing)
+{
+    kickmsg::channel::Config cfg;
+    cfg.max_subscribers   = 2;
+    cfg.sub_ring_capacity = 4;
+    cfg.pool_size         = 8;
+    cfg.max_payload_size  = 32;
+
+    std::string topic(200, 't');
+    std::string shm = topic_shm(topic.c_str());
+    track(shm);
+    // Held open: a Windows mapping is destroyed with its last handle.
+    auto reg = kickmsg::Registry::open_or_create(KMSG_NAMESPACE);
+    {
+        kickmsg::Node node("long", KMSG_NAMESPACE);
+        auto pub = node.advertise(topic.c_str(), cfg);
+        auto participants = reg.snapshot();
+        ASSERT_EQ(participants.size(), 1u);
+        EXPECT_EQ(participants[0].shm_name, shm);
+    }
+
+    auto listed = reg.regions();
+    ASSERT_EQ(listed.size(), 1u);
+    EXPECT_EQ(listed[0].shm_name, shm);
+
+    kickmsg::SharedMemory::unlink(listed[0].shm_name);
+    kickmsg::SharedMemory probe;
+    EXPECT_FALSE(probe.try_open(shm));
 }

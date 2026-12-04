@@ -39,16 +39,6 @@ namespace kickmsg
 
     namespace
     {
-        /// Ensure the logical name starts with '/' for ROS-style display.
-        std::string with_leading_slash(std::string s)
-        {
-            if (s.empty() or s.front() != '/')
-            {
-                s.insert(s.begin(), '/');
-            }
-            return s;
-        }
-
         /// Mailbox logical path: owner is part of the identity, so callers
         /// (both sender and recipient) see the same "/owner/tag" topic.
         std::string mailbox_topic(char const* owner, char const* tag)
@@ -146,6 +136,16 @@ namespace kickmsg
                 return;
             }
 
+            if (not reg.add_region(shm_name, topic_name, channel_type, kind)
+                and not region_table_full_warned_)
+            {
+                std::fprintf(stderr,
+                    "kickmsg: region table of the registry for namespace '%s' is full; "
+                    "region '%s' will not appear in discovery "
+                    "(further region-table-full events suppressed on this Node)\n",
+                    namespace_.c_str(), shm_name.c_str());
+                region_table_full_warned_ = true;
+            }
             uint32_t slot = reg.register_participant(
                 shm_name, topic_name, channel_type, kind, role, name_);
             if (slot == INVALID_SLOT)
@@ -395,12 +395,12 @@ namespace kickmsg
 
     void Node::unlink_topic(char const* topic) const
     {
-        SharedMemory::unlink(make_topic_name(topic));
+        Registry::unlink_region(namespace_, make_topic_name(topic));
     }
 
     void Node::unlink_broadcast(char const* channel) const
     {
-        SharedMemory::unlink(make_broadcast_name(channel));
+        Registry::unlink_region(namespace_, make_broadcast_name(channel));
     }
 
     void Node::unlink_mailbox(char const* tag, char const* owner_node) const
@@ -410,7 +410,7 @@ namespace kickmsg
         {
             owner = name_.c_str();
         }
-        SharedMemory::unlink(make_mailbox_name(owner, tag));
+        Registry::unlink_region(namespace_, make_mailbox_name(owner, tag));
     }
 
     std::optional<SchemaInfo> Node::topic_schema(char const* topic) const
@@ -446,7 +446,7 @@ namespace kickmsg
 
     void Node::unlink_blackboard(char const* name) const
     {
-        SharedMemory::unlink(Blackboard::shm_name(namespace_, name));
+        Registry::unlink_region(namespace_, Blackboard::shm_name(namespace_, name));
     }
 
     std::string Node::make_topic_name(char const* topic) const

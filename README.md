@@ -183,7 +183,7 @@ region.reclaim_orphaned_slots();
 ## CLI (`kickmsg`)
 
 Installing the Python wheel puts a `kickmsg` command on `$PATH` that
-inspects running channels via a shared participant registry (one per
+inspects the channels of a namespace via a shared registry (one per
 namespace, backed by a SHM region at `/{namespace}_registry`).  Works
 identically on Linux, macOS, and Windows — no `/dev/shm` filesystem
 walk required.

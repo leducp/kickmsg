@@ -250,9 +250,8 @@ def cmd_list(args) -> int:
     rows = [[_LIST_COLUMNS[c][1](t) for c in cols] for t in topics]
     print(_render_table(headers, rows))
     if not topics:
-        # Friendly hint but no error — empty output is a valid state
-        # (no participants yet, or all cleanly deregistered).
-        print(f"\n(no participants in namespace '{args.namespace}')",
+        # Friendly hint but no error -- empty output is a valid state.
+        print(f"\n(no regions in namespace '{args.namespace}')",
               file=sys.stderr)
     return 0
 

@@ -8,6 +8,7 @@
 
 #include "kickmsg/Blackboard.h"
 #include "kickmsg/Hash.h"
+#include "kickmsg/Registry.h"
 #include "kickmsg/os/Process.h"
 
 using namespace kickmsg;
@@ -36,8 +37,17 @@ protected:
     static constexpr char const* NS   = "bbtest";
     static constexpr char const* NAME = "board";
 
-    void SetUp()    override { Blackboard::unlink(NS, NAME); }
-    void TearDown() override { Blackboard::unlink(NS, NAME); }
+    void SetUp() override
+    {
+        Blackboard::unlink(NS, NAME);
+        Registry::unlink(NS);
+    }
+
+    void TearDown() override
+    {
+        Blackboard::unlink(NS, NAME);
+        Registry::unlink(NS);
+    }
 
     blackboard::Config small_cfg()
     {
@@ -806,6 +816,19 @@ TEST_F(BlackboardTest, DirectOpenDetectsSanitizedNameCollision)
     auto first = Blackboard::open_or_create(NS, "a:b", cfg);
     EXPECT_THROW(Blackboard::open_or_create(NS, "a b", cfg), std::runtime_error);
     Blackboard::unlink(NS, "a:b");
+}
+
+TEST_F(BlackboardTest, OpenOrCreateListsTheBoardWithoutANode)
+{
+    // Held open: a Windows mapping is destroyed with its last handle.
+    auto namespace_registry = Registry::open_or_create(NS);
+    auto board              = open();
+
+    auto listed = namespace_registry.regions();
+    ASSERT_EQ(1u, listed.size());
+    EXPECT_EQ(Blackboard::shm_name(NS, NAME), listed[0].shm_name);
+    EXPECT_EQ(registry::Blackboard, listed[0].kind);
+    EXPECT_EQ("/board", listed[0].topic_name);
 }
 
 TEST_F(BlackboardTest, TryOpenReportsAnUninitializedRegionRatherThanAbsent)

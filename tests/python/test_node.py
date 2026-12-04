@@ -5,10 +5,8 @@ from __future__ import annotations
 import kickmsg
 
 
-def test_advertise_and_subscribe_on_one_node(small_cfg):
-    # Each Node test uses unique prefixes to avoid SHM name collisions
-    # across test runs.  unlink_topic in tear-down keeps the namespace clean.
-    node = kickmsg.Node("tn", "pytest_adv")
+def test_advertise_and_subscribe_on_one_node(kmsg_namespace, small_cfg):
+    node = kickmsg.Node("tn", kmsg_namespace)
     try:
         pub = node.advertise("data", small_cfg)
         sub = node.subscribe("data")
@@ -18,9 +16,9 @@ def test_advertise_and_subscribe_on_one_node(small_cfg):
         node.unlink_topic("data")
 
 
-def test_subscribe_or_create_late_binding(small_cfg):
-    listener = kickmsg.Node("listener", "pytest_late")
-    driver = kickmsg.Node("driver", "pytest_late")
+def test_subscribe_or_create_late_binding(kmsg_namespace, small_cfg):
+    listener = kickmsg.Node("listener", kmsg_namespace)
+    driver = kickmsg.Node("driver", kmsg_namespace)
     try:
         sub = listener.subscribe_or_create("imu", small_cfg)
         pub = driver.advertise_or_join("imu", small_cfg)
@@ -30,9 +28,9 @@ def test_subscribe_or_create_late_binding(small_cfg):
         listener.unlink_topic("imu")
 
 
-def test_mailbox_pattern(small_cfg):
-    owner = kickmsg.Node("owner", "pytest_mbx")
-    caller = kickmsg.Node("caller", "pytest_mbx")
+def test_mailbox_pattern(kmsg_namespace, small_cfg):
+    owner = kickmsg.Node("owner", kmsg_namespace)
+    caller = kickmsg.Node("caller", kmsg_namespace)
     try:
         inbox = owner.create_mailbox("inbox", small_cfg)
         send = caller.open_mailbox("owner", "inbox")
