@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <stdexcept>
@@ -188,28 +187,6 @@ namespace kickmsg
         char byte = 1;
         (void) ::sendto(to_socket(sender_), &byte, sizeof(byte), 0,
                         reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    }
-
-    void WaitSet::add_native(int fd)
-    {
-        if (fd < 0)
-        {
-            return;
-        }
-        if (std::find(fds_.begin(), fds_.end(), fd) == fds_.end())
-        {
-            fds_.push_back(fd);
-        }
-    }
-
-    void WaitSet::remove_native(int fd)
-    {
-        auto position = std::find(fds_.begin(), fds_.end(), fd);
-        if (position != fds_.end())
-        {
-            *position = fds_.back();
-            fds_.pop_back();
-        }
     }
 
     bool WaitSet::wait(nanoseconds timeout) const
