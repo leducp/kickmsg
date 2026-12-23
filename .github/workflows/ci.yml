@@ -27,6 +27,16 @@ jobs:
             label: tsan
             configure_args: "--with=unit_tests --with=tsan"
 
+          # Linux x86_64: ASAN + UBSAN
+          - os: ubuntu-latest
+            label: asan-ubsan
+            configure_args: "--with=unit_tests --with=asan --with=ubsan"
+
+          # Linux ARM64: weakly-ordered CPU, native run
+          - os: ubuntu-24.04-arm
+            label: arm64-tests
+            configure_args: "--with=unit_tests"
+
           # Linux x86_64: benchmarks
           - os: ubuntu-latest
             label: benchmarks
@@ -77,6 +87,7 @@ jobs:
           # exits 0, so the job stays green (see tests/README.md rung 4).
           # tests/tsan.supp documents each suppression and why it is benign.
           TSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/tsan.supp:halt_on_error=1:exitcode=66"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
         run: ctest . --output-on-failure
         shell: bash
 
@@ -122,7 +133,7 @@ jobs:
         run: file build_arm/kickmsg_unit build_arm/kickmsg_stress_test | grep "ARM aarch64"
         shell: bash
 
-  # Build wheels on every push to catch regressions; only the tagged
+  # Build and test wheels (pyproject.toml test-command) on every push; only the tagged
   # release job uploads to PyPI.
   build-wheels:
     name: Build Python Wheels (${{ matrix.os }})

@@ -41,6 +41,8 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 build = ["cp310-*", "cp311-*", "cp312-*"]
 skip = ["cp310-musllinux*", "cp311-musllinux*", "cp312-musllinux*"]
+test-requires = ["pytest"]
+test-command = "pytest {project}/tests/python"
 
 [[tool.cibuildwheel.overrides]]
 # nanobind does not support Stable ABI for Python < 3.12 - Linux

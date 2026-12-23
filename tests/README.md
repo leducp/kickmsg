@@ -54,6 +54,12 @@ a bounded stress pass. Expect:
 100% tests passed, 0 tests failed out of 7
 ```
 
+The Python bindings have their own suite, which CI runs against every built
+wheel:
+```bash
+pip install . pytest && pytest tests/python
+```
+
 ### 2. Full local pass -- minutes, before a PR / after touching lock-free or platform code
 ```bash
 scripts/validate.sh
