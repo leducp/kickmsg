@@ -426,7 +426,7 @@ namespace kickmsg
         uint64_t change_seq() const;
 
         /// Block until change_seq() differs from `last_seen`, or `timeout`
-        /// elapses.  Returns true on a change, false on timeout.
+        /// elapses.
         ///
         /// Read change_seq() BEFORE processing, process, then wait on that
         /// value: that is what closes the lost-wakeup window.  One region-wide
