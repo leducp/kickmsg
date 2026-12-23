@@ -83,8 +83,8 @@ bool run_subscriber_churn()
 
     // After all threads joined, every slot should be back in the pool.
     // This validates two critical invariants:
-    //   1. start_pos_ is captured BEFORE CAS to Live (no missed entries)
-    //   2. drain_unconsumed releases all entries in [start_pos_, wp)
+    //   1. read_pos_ is taken AFTER the CAS to Live (no replay of the previous tenant)
+    //   2. drain_unconsumed releases every claim left in the ring
     // A refcount leak here indicates a gap in the drain window.
     ok &= verify_gc_zero(region, cfg);
     ok &= verify_refcounts_zero(region, cfg);

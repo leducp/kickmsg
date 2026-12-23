@@ -57,8 +57,7 @@ rings. No ring ever has two readers.
                  │          │                │
                  └──►...    │                │
                             │                │
-           read + rc--      │                │  read + rc--
-          (or evict+rc--)   │                │ (or evict+rc--)
+           read (pin, unpin)│                │  read (pin, unpin)
                             ▼                ▼
                        Subscriber X     Subscriber Y
                        (read_pos=41)    (read_pos=39)
@@ -69,11 +68,11 @@ rings. No ring ever has two readers.
 (2) writes its payload, (3) pre-sets the refcount to `max_subs` (the
 maximum number of subscriber rings), then (4) pushes the slot index into
 each Live ring via CAS, releasing the reference inline for non-Live rings.
-On the other end, each subscriber reads entries from its own ring and
-decrements the slot's refcount. When the ring wraps, the publisher evicts
-the oldest entry and decrements its slot's refcount too. In both cases,
-whoever drives the refcount to 0 (5) pushes the slot back to the free
-stack, completing the cycle.
+On the other end, each subscriber reads entries from its own ring, pinning
+the slot only while it uses it: reading releases nothing. When the ring wraps,
+the publisher replaces the oldest entry and releases its reference. Whoever
+drives the refcount to 0 (5) pushes the slot back to the free stack,
+completing the cycle.
 
 The rings are independent: each subscriber consumes at its own pace.
 A slow subscriber only overflows **its own ring** -- fast subscribers
@@ -123,20 +122,8 @@ the user's responsibility.
 
 The region header is self-describing and forward-compatible.
 
-`version` is 10. It adds the schema blob area: `Header` gained
-`schema_blob_offset` and `schema_blob_capacity`, `config_hash` chains
-`schema_capacity`, and `SchemaInfo` carved `blob_hash`, `blob_size` and
-`blob_algo` out of its reserved bytes (see Payload Schema Descriptor). A
-version-9 peer would place the rings at the wrong offset.
-
-Version 9 left `Header` and `SubRingHeader` unchanged from 8; that
-bump covered the entry and slot layouts. `Entry` replaced its
-`slot_idx` + `payload_len` pair with the single 64-bit `meta` claim word
-(see Entry meta-word encoding), and `SlotHeader` grew from 8 to 16 bytes
-to carry `payload_len`. Both drive ring-stride and slot-stride math, so
-a version-8 peer would misread every entry and slot. Version 8 itself
-changed no struct: it gave `has_waiter` the `WaiterCarrier(2)` value,
-which a version-7 publisher would misread as a futex waiter.
+`version` is 10. It guards the shared layout and the entry protocol; any
+change to either bumps it.
 
 A version mismatch is fatal, never negotiated: `open()`,
 `attach_open()` and `create_or_open()` throw `VersionMismatch` at once
@@ -332,19 +319,6 @@ region.
   first, here's what they wrote, you decide." The library never
   throws on schema grounds.
 
-Layout version history since the schema descriptor (v4): v5 added
-the cross-process runtime counters to `SubRingHeader`
-(`dropped_count`, `lost_count` -- see the Subscriber Ring section);
-v6 added the ring owner identity (`owner_pid`, `owner_starttime`)
-that `reclaim_dead_rings()` keys on; v7 changed the entry commit
-protocol (position-tagged locks, skip markers -- see the
-sequence-word encoding below) and added `steal_count` and
-`identity_hash` to the header; v10 added the schema blob area
-(`schema_blob_offset`, `schema_blob_capacity`, and the `blob_*` fields
-of `SchemaInfo`). Each bump changes the in-memory
-meaning of shared bytes, so mixed-version binaries cannot share a
-region; mismatches are rejected at `open()` by the version check.
-
 The blackboard has no schema slot in v1: its values are per-key and
 heterogeneous, so one descriptor per region would describe nothing.
 Users who need it can carry a type tag in the value bytes.
@@ -531,9 +505,9 @@ the snapshot: the re-read would match, and the ring would park on a wake
 the publisher never sent, having read `has_waiter` while it was still
 `WaiterNone`.  `receive()` survives that ordering only because the kernel
 re-checks the word inside `futex_wait`; a descriptor has no such re-check,
-so the ordering is the whole guard.  `disarm_wait()` drains a Waker it
-privately owns and leaves a shared one to its owner, or one subscriber
-would swallow another's wake.
+so the ordering is the whole guard.  `disarm_wait()` never drains: the
+Waker's owner does, once per wait, or one subscriber would swallow
+another's wake.
 
 `wait_any()` waits on a whole set by polling every distinct descriptor the
 set holds -- any number of them; only the buffer they are gathered into is
@@ -560,7 +534,7 @@ bit 62 = repair bit) and a 62-bit value:
                       no payload ever arrived at this position
   10  locked          a publisher is mid-commit at pos
                       (position-tagged lock, unique per position)
-  11  repair-locked   a repairer owns the entry mid-steal
+  11  unused          never written; reads as locked
 ```
 
 Lock values are unique -- a position is claimed by exactly one
@@ -611,7 +585,7 @@ and subscribers. `info()` re-bounds the live `creator_name_len` against
 the validated tail `[sizeof(Header), schema_blob_offset)`, and
 `schema_blob()` re-bounds the live `blob_size` against the validated
 `schema_blob_capacity`. `sub_ring_at`, `slot_at` and `treiber_pop` take a
-`Geometry` (or an explicit pool base and stride), never a `Header`, so the
+`Geometry`, never a `Header`, so the
 shared fields have no path into pointer arithmetic. `SampleView` stores
 the slot pointer already resolved by its subscriber.
 
@@ -634,8 +608,8 @@ of death. A slow-but-alive publisher could still execute its
 pending `fetch_sub`, causing the same underflow.
 
 **Publisher self-repair**: when a publisher times out on a stuck
-entry, it heals the entry in place (a CAS steal, then a skip-marker
-commit) so the next publisher at that position succeeds without
+entry, it heals the entry in place (one CAS from the stale word to a skip
+marker) so the next publisher at that position succeeds without
 timeout. This handles both Case A (stale position-tagged lock, only
 when one lock value provably spanned the whole timeout) and Case B
 (stale entry >1 wrap behind).
@@ -644,24 +618,9 @@ The operator primitives `repair_locked_entries()` and
 health monitoring, but most crash residue is now self-healed by
 publishers on the hot path.
 
-**Ordering invariant**: the subscriber reads `write_pos` BEFORE the
-CAS to Live (`Subscriber.cc`: `write_pos.load(acquire)` then
-`state_flight.compare_exchange_strong(Free, Live, acq_rel)`), and
-reads it AGAIN after winning the CAS. The two reads serve different
-purposes:
-
-- The pre-CAS value becomes `start_pos_`, the drain floor. Once the
-  ring is Live, publishers can immediately `fetch_add(write_pos)`,
-  racing with the read; capturing first guarantees `start_pos_ <= any
-  position a publisher can claim after seeing Live`. Without that,
-  `drain_unconsumed`'s window `[start_pos_, wp)` could miss entries
-  committed between the CAS and the read -- a refcount leak.
-- The post-CAS value seeds `read_pos_` (the larger of the two reads
-  wins). The pre-CAS value can be stale -- there is no happens-before
-  edge to the previous tenant's final position -- and consuming from
-  it would replay messages left over from the previous tenancy.
-
-**Anyone editing the Subscriber constructor must preserve this order.**
+The subscriber seeds `read_pos_` from `write_pos` *after* winning the CAS.
+An earlier read has no happens-before edge to the previous tenant's final
+position, and consuming from it would replay that tenant's messages.
 
 A newly joined subscriber may miss a small number of in-flight
 publishes during the visibility window right after attachment:
@@ -765,9 +724,9 @@ Publisher
    |   |
    |   | Lock failure:
    |   |   Self-repair:             Steal a provably-stale entry (lock
-   |   |     CAS to seq_repair(pos)  value stable across the whole wait,
-   |   |     store INVALID_SLOT      or committed >1 wrap behind) and
-   |   |     commit seq_skip(pos)    commit it as an EMPTY SKIP MARKER so
+   |   |     CAS to seq_skip(pos)    value stable across the whole wait,
+   |   |                             or committed >1 wrap behind) and
+   |   |                             commit it as an EMPTY SKIP MARKER so
    |   |                             the NEXT publisher at this position
    |   |                             succeeds without timeout. The CAS
    |   |                             backs off if a live writer wins.
@@ -890,7 +849,7 @@ Ring[0] wraps -> evicts Slot[5]:
   refcount.fetch_sub(1) -> was 2, now 1
   1 != 0 -> slot stays alive (Ring[1] still references it)
 
-Ring[1] subscriber reads Slot[5]:
+Ring[1] wraps -> evicts Slot[5]:
   refcount.fetch_sub(1) -> was 1, now 0
   0 -> treiber_push(Slot[5]) back to free stack
 ```
@@ -1027,7 +986,7 @@ A slot goes through the following states:
     │  - Ring overflow eviction     (publisher evicts oldest entry)
     │  - drain_unconsumed()         (subscriber destructor releases
     │                                the ring's reference for all
-    │                                entries in the live window)
+    │                                claims left in the ring)
     │
     │  Note: try_receive() pins (rc+1) and unpins (rc-1) the slot
     │  during memcpy — net zero. The ring's original reference is
@@ -1104,14 +1063,10 @@ After CAS on write_pos, before     Two sub-cases depending on whether
 
                                    In both cases the position ends as
                                    a skip marker: the subscriber
-                                   counts it as one lost message
-                                   without reading the metadata, and
-                                   any slot ref the stale entry held
-                                   is recovered by
-                                   reclaim_orphaned_slots. (The
-                                   repair's INVALID_SLOT store is a
-                                   diagnostic only -- nothing trusts
-                                   metadata under a skip tag.)
+                                   counts it as one lost message. The
+                                   entry keeps its claim, so the slot
+                                   it names is released by the next
+                                   publisher here or by a drain.
 
 After sequence store               No issue. Entry is committed.
                                    Subscribers can read it normally.
@@ -1143,11 +1098,12 @@ most once, so this proves a single holder exceeded the commit budget.
 
 On timeout, the publisher:
 1. Attempts the CAS lock -- if it fails, the publisher **self-repairs**:
-   it steals a provably-stale entry (stable lock, or committed >1 wrap
-   behind) with a CAS to `seq_repair(pos)` and commits it as a skip
-   marker (`seq_skip(pos)`: tag 01, word carrying pos + 1) so the next
-   publisher at this position succeeds without paying the timeout. The
-   CAS backs off if a live writer commits first. A stolen-from
+   it CASes a provably-stale entry (stable lock, or committed >1 wrap
+   behind) to a skip marker (`seq_skip(pos)`: tag 01, word carrying
+   pos + 1) so the next publisher at this position succeeds without
+   paying the timeout. The CAS fails if a live writer commits first. It is
+   a single step on purpose: a repairer descheduled between two would
+   resume and overwrite a newer commit. A stolen-from
    publisher that was merely slow records a drop instead of corrupting
    the entry: its claim take-over is refused by the position-ordering
    rule no matter how late it resumes, and its CAS commit then fails.
@@ -1208,7 +1164,7 @@ B       Publisher crashes after            Slot refcount inflated;
 ```
 
 **Class A is fully closed** via the `in_flight` quiescence protocol
-and full-window drain:
+and a full-ring drain:
 
 ```
 ~Subscriber():
@@ -1218,24 +1174,17 @@ and full-window drain:
        a) success: quiescence achieved
        b) timeout: publisher likely crashed — skip drain (see below)
     3. if quiesced: drain_unconsumed(ring):
-         wp = ring.write_pos            — now guaranteed final
-         oldest = max(0, wp - capacity)
-         for each entry in [max(oldest, start_pos), wp):
-           if the claim word names a slot:
-             CAS the claim to "no slot" -- makes this idempotent; a
-                                           second pass finds nothing
-             slot.refcount--
-             if refcount == 0: treiber_push(slot)
-           else:
-             skip (already drained, or never claimed anything)
+         for every entry whose claim word names a slot:
+           CAS the claim to "no slot"   — idempotent; a second pass finds nothing
+           slot.refcount--
+           if refcount == 0: treiber_push(slot)
     4. state = Free (release)           — ring available for a new subscriber
                                           (timeout path: CAS that preserves
                                           the crashed publisher's in_flight)
 ```
 
-The key invariant: `in_flight` is incremented by publishers BEFORE
-reading `state`, so once `in_flight == 0` after `state = Draining`, no
-publisher can be admitted. `write_pos` is truly final.
+Admission checks `Live` and increments `in_flight` in one CAS, so once
+`in_flight == 0` under `Draining` no publisher can write to the ring.
 
 **Timeout path**: if `in_flight` does not reach 0 within
 `commit_timeout`, the destructor does **not** force `in_flight` to 0
@@ -1243,23 +1192,14 @@ and does **not** run `drain_unconsumed()`. Forcing in_flight would
 break the quiescence invariant: a slow-but-alive publisher could still
 be mid-commit, and drain would race with it, causing double-decrements.
 Instead, the destructor skips drain and transitions directly to `Free`.
-Leaked slot references are recoverable by the GC paths
-(`repair_locked_entries` + `reclaim_orphaned_slots`). A diagnostic
+The claims stay in the ring: the next publisher at each entry, or the next
+tenant's drain, releases them. A diagnostic
 counter `drain_timeouts()` is incremented for observability.
 
-The drain walks `[max(oldest, start_pos), wp)` — not just
-`[read_pos, wp)` — because `try_receive()` pins and unpins the slot
-(net-zero refcount change), leaving the ring's original reference
-(rc=1) on consumed entries. Those entries in `[start_pos, read_pos)`
-must also be released. `start_pos` is the `write_pos` captured at
-subscriber construction, ensuring a reused ring slot doesn't
-double-release entries from a previous subscriber.
-
-Drain keys off the **claim word, not the sequence**: the claim is what
-owns a reference, and an entry a repairer turned into a skip marker
-still holds one. Keying off `sequence == pos + 1` would strand those.
-Clearing the claim as part of the release prevents a future
-publisher's eviction from double-decrementing the refcount.
+The drain covers the whole ring, not a window: receiving releases nothing, so
+consumed entries still hold a reference, and so do entries an earlier tenant
+could not drain. It keys off the **claim word, not the sequence** -- the claim
+is what owns a reference, and a skip-marked entry still holds one.
 
 For `try_receive_view()`, a live `SampleView` holds an extra pin
 (rc=2: ring ref + view pin). The drain releases the ring ref (rc→1);
@@ -1267,12 +1207,9 @@ For `try_receive_view()`, a live `SampleView` holds an extra pin
 
 ### Leak budget
 
-Only Class B can leak slots. Each publisher crash leaks at most
-**2 pool slots**:
-
-- The slot the crashed publisher allocated (refcount stuck > 0 because
-  the remaining rings were never visited for inline release; or
-  refcount 0 and off the free stack, for a crash before the pre-set)
+Only Class B can leak slots, at most **one per publisher crash**: the slot it
+had allocated (refcount stuck > 0 because the remaining rings were never
+visited, or refcount 0 and off the free stack for a crash before the pre-set).
 
 A steal does **not** add to this budget. It leaves the entry's claim
 word intact, so the slot it names stays reachable: the next publisher
@@ -1312,29 +1249,13 @@ Recovery is split into two methods with different safety profiles:
 
 **`repair_locked_entries()`** — safe under live traffic.
 
-Scans all ring entries. Stale committed entries (>1 wrap behind,
-including stale skip markers) are stolen immediately; locked entries
-are collected and re-checked after a full `commit_timeout` grace
-sleep -- the same position-tagged lock value at both instants proves
-its unique holder exceeded the commit budget. Every steal takes
-ownership with a CAS to `seq_repair(pos)` before touching the entry,
-then commits the entry as a skip marker (`seq_skip(pos)`: tag 01,
-word carrying pos + 1). The claim word is left exactly as it was: it
-is the only record of which slot the entry still references. A live
-publisher that commits first wins the CAS race and the repairer backs
-off; a stolen-from publisher that was merely slow records a drop.
-Subscribers count a skip-marked position as one lost message: no
-payload was ever committed there.
-
-Residuals:
-- The victim's late write is refused, whenever it resumes: taking the
-  claim over requires replacing metadata from an older position, and
-  by then the entry carries its successor's. There is no window in
-  which a resumed publisher can reach a newer entry.
-- No slot reference leaks. The stolen entry keeps its claim, so the
-  next publisher at that index releases it on the normal take-over
-  path -- which matters because a steal needs no crash, only a
-  publisher descheduled past `commit_timeout`.
+Entries committed more than one wrap behind are stolen immediately. Locked
+entries are re-checked after a full `commit_timeout`: the same position-tagged
+lock at both instants proves its unique holder exceeded the commit budget. A
+live publisher that commits first wins the CAS; a stolen-from one records a
+drop. The claim word is left alone -- it is the only record of which slot the
+entry references -- so no reference leaks, which matters because a steal needs
+no crash, only a publisher descheduled past `commit_timeout`.
 
 ```
 repair_locked_entries(region):
@@ -1352,11 +1273,7 @@ repair_locked_entries(region):
             steal(entry, pos, seq)
 
 steal(entry, pos, observed):                           // entry_steal_and_skip
-    CAS entry.sequence: observed -> seq_repair(pos)    // live writer wins: back off
-    // entry.meta is deliberately untouched: it is the only record of
-    // which slot this entry still references, and the victim cannot
-    // damage it (its own write is a guarded compare-exchange).
-    entry.sequence    = seq_skip(pos)                  // release: committed, empty
+    CAS entry.sequence: observed -> seq_skip(pos)      // live writer wins: back off
 ```
 
 **`reclaim_orphaned_slots()`** -- requires full quiescence.
@@ -1406,108 +1323,25 @@ reclaim_orphaned_slots(region):
             treiber_push(free_top, slot[idx], idx)
 ```
 
-### What this recovers
-
-```
-Crash scenario                       GC effect
-──────────────────────────────────────────────────────────────────────
-After treiber_pop, before publish    Slot has refcount 0, not in any
-                                     ring, not in the free stack. The
-                                     free-stack membership walk proves
-                                     it off-stack, and it appears in no
-                                     committed entry -> reclaimed.
-
-After refcount pre-set, delivered    Slot is in k rings but refcount
-  to k of N rings                    is max_subs. The k ring references
-                                     keep it in the `referenced` set,
-                                     so GC cannot blindly reclaim it.
-                                     However, once those k entries are
-                                     eventually evicted or consumed,
-                                     refcount drops to (max_subs - k)
-                                     and no ring references remain →
-                                     next GC pass reclaims it.
-
-After write_pos CAS, before          Entry is overwritten after
-  sequence store                     commit_timeout. The crashed slot's
-                                     index may be garbage and won't
-                                     appear in any committed entry →
-                                     reclaimed on next GC pass.
-```
-
 ### API
 
-```cpp
-// Lightweight health check — read-only, safe under live traffic.
-// Call periodically from a supervisor to detect crash damage.
-// Note: a single nonzero reading may be a transient state (e.g.,
-// Draining ring with publishers finishing). Call twice with a gap
-// > commit_timeout; persistent counts indicate a real crash.
-auto report = region.diagnose();
-// report.locked_entries:  entries holding a position-tagged lock, or
-//                         committed >1 wrap stale (incl. stale skip markers)
-// report.retired_rings:   Free rings with stale in_flight > 0
-// report.draining_rings:  Draining rings with in_flight > 0 (usually transient)
-// report.dead_rings:      Live/Draining/Reclaiming rings whose owner is gone
-// report.live_rings:      active subscriber rings
-// report.schema_stuck:    schema slot at Claiming (advisory; may be a live claim)
+| Call | Live traffic | Effect |
+|---|---|---|
+| `diagnose()` | safe | Counts locked entries and rings by state. Read it twice, more than one `commit_timeout` apart: a single nonzero count may be transient. |
+| `repair_locked_entries()` | safe | Turns stale entries into skip markers. Sleeps one `commit_timeout` if any entry is locked. |
+| `reclaim_dead_rings()` | safe | Frees rings whose subscriber process died. |
+| `reset_retired_rings()` | **unsafe** | Zeroes `in_flight` on `Free` rings. Only after confirming the crashed publisher is gone. |
+| `reclaim_orphaned_slots()` | **unsafe** | Returns leaked slots to the pool. Needs full quiescence. |
 
-// Safe under live traffic — commits poisoned ring entries as skip
-// markers (CAS steal after a grace re-check; blocks one commit_timeout
-// when locked entries exist). Can be called on a health-check timer.
-std::size_t repaired = region.repair_locked_entries();
-
-// Reclaims rings whose owning subscriber process has died. Safe under
-// live traffic: only provably-dead owners (pid + start time) are touched.
-std::size_t dead = region.reclaim_dead_rings();
-
-// Resets retired rings (Free | in_flight>0) so new subscribers can
-// claim them. Only safe after confirming the crashed publisher is gone.
-// Deliberate post-crash action, not a routine maintenance call.
-std::size_t reset = region.reset_retired_rings();
-
-// Requires full quiescence — reclaims orphaned slots.
-std::size_t reclaimed = region.reclaim_orphaned_slots();
-```
-
-**`diagnose()`** — read-only scan, safe under live traffic. Returns
-counts of locked entries and stuck rings. The supervisor calls this
-periodically; persistent nonzero counts signal recovery is needed.
-
-**`repair_locked_entries()`** -- commits provably-stale entries as
-skip markers. Safe under live traffic: steals are CAS-guarded and
-gated on a commit_timeout grace re-check, so a live publisher always
-wins and a slow one detects the theft. Can run on a timer.
-
-**`reclaim_dead_rings()`** -- reclaims `Live`/`Draining`/`Reclaiming`
-rings whose owning subscriber process has died, identified by the
-`owner_pid` + `owner_starttime` recorded on the ring at claim time
-and checked against the OS (same liveness test as
-`Registry::sweep_stale`). Safe under live traffic and against
-concurrent reclaimers: a single-shot CAS moves the ring to
-`Reclaiming`, owner death is re-verified under that exclusivity, then
-the ring is freed -- or restored, if the check turned out to have
-raced a fresh claim (the restore loop only acts while the state is
-still `Reclaiming`, so it never stomps the owner's own teardown). A
-slow-but-alive subscriber is never touched.
-A reclaimer that crashes mid-pass leaves the ring at `Reclaiming`;
-that residue is recovered by a later call (owner dead) or by the live
-owner's own teardown.
-`in_flight` is preserved (a mid-commit publisher must still
-`fetch_sub`), so a reclaimed ring with leftover `in_flight` lands in
-the retired state for `reset_retired_rings()` to finish.
-
-**`reset_retired_rings()`** — resets stuck rings (`Free | in_flight>0`
-→ `Free | in_flight=0`). Only safe after confirming the crashed
-publisher is gone. Unlike `repair_locked_entries()`, this is a
-deliberate post-crash action. For a dead *subscriber* prefer
-`reclaim_dead_rings()`, which is liveness-checked and cannot underflow
-`in_flight` against a slow publisher.
-
-**`reclaim_orphaned_slots()`** -- counts ring-entry claims per slot and
-walks the free stack for membership, then frees any off-stack slot with
-no claim and resets every other off-stack slot's refcount to its claim
-count. NOT safe under live traffic -- requires all publishers
-quiesced and no outstanding `SampleView` objects.
+`reclaim_dead_rings()` identifies the owner by the `owner_pid` +
+`owner_starttime` recorded at claim time. A single-shot CAS moves the ring to
+`Reclaiming`, death is re-verified under that exclusivity, then the ring is
+freed -- or restored, if the check raced a fresh claim. The restore only acts
+while the state is still `Reclaiming`, so it never stomps the owner's own
+teardown. A reclaimer that crashes mid-pass leaves `Reclaiming` behind; a
+later call, or the live owner's teardown, recovers it. `in_flight` is
+preserved because a mid-commit publisher still owes its `fetch_sub`, so a ring
+with leftovers ends up retired, for `reset_retired_rings()` to finish.
 
 ### Recommended recovery sequence
 
@@ -1643,7 +1477,7 @@ platform-specific implementations in `os/<platform>/`.
 Abstraction      Header                Linux              macOS              Windows
 ──────────────────────────────────────────────────────────────────────────────────────
 SharedMemory     kickmsg/os/           shm_open           shm_open           CreateFileMapping
-                 SharedMemory.h        ftruncate/mmap     ftruncate/mmap     MapViewOfFile
+                 SharedMemory.h        fallocate/mmap     ftruncate/mmap     MapViewOfFile
 Futex            kickmsg/os/           SYS_futex          __ulock_wait       WaitOnAddress
                  Futex.h               FUTEX_WAIT/_WAKE   __ulock_wake       WakeByAddressAll
 Time             kickmsg/os/           clock_nanosleep    nanosleep          QueryPerformanceCounter
@@ -1987,16 +1821,7 @@ Registry invariants:
 
 - **Field order is ABI.**  Any field reorder or resize of an entry
   must bump `registry::VERSION`.
-  So must a protocol change on an unchanged layout: version 4 kept every
-  offset but made the generation parity-based (odd = held), which a
-  version-3 writer would violate. Version 5 also kept every offset but
-  moves names as atomic words; a version-4 peer's plain `memcpy` would
-  race them again. Version 6 appends the `RegionEntry` table; a
-  version-5 peer would size the segment without it and never maintain
-  region rows. It also widens `shm_name` from 128 to 264 bytes, taken
-  from the padding, so every name `compose_shm_name` accepts (256 chars
-  on Linux, 260 on Windows) is stored whole and can be unlinked from a
-  listing.
+  So must a protocol change on an unchanged layout.
 - **A version mismatch is fatal.**  Opening a registry stamped with
   another `registry::VERSION` throws `VersionMismatch`; there is no
   migration and no fallback. The shm name is unversioned on purpose, so
@@ -2334,51 +2159,12 @@ board moved under it -- read it first, list, then compare.
 
 ### Key claim and uniqueness
 
-`declare()` first scans for an `Active` entry holding the key (takeover),
-then claims the first `Free` entry. The second path needs care: two
-processes can both miss a not-yet-existing key and then claim two
-*different* free entries for it, which would break the one-owner-per-key
-invariant.
-
-The resolution is index-ordered. A claimant writes the key bytes, then
-release-stores `key_hash` last -- so `key_hash != 0` means "this claim's
-key is knowable", and a `Free` entry always reads `key_hash == 0`
-(`sweep_stale` clears it, the one field it does clear). The claimant then
-scans every *lower* index:
-
-- a lower index holding this key -> back out to `Free` and retry;
-- a lower index `Claiming` with `key_hash == 0` -> its key is not yet
-  knowable, so wait and re-scan;
-- otherwise -> finalize to `Active`.
-
-Only lower indices are ever waited on, which makes the wait graph a DAG:
-index 0 never waits, so someone always makes progress.
-
-A claimant killed mid-claim is handled, not merely tolerated. Owner
-identity (`owner_starttime`, then a release-store of `owner_pid`) is
-published **first**, immediately after the `Free -> Claiming` CAS and
-before the key bytes -- so an abandoned claim stays attributable and
-`sweep_stale()` reclaims it. Without that ordering, an abandoned claim
-that had already published `key_hash` would make its key undeclarable
-forever, since every later claimant would read it as a permanent
-conflict. `declare()` therefore sweeps and retries once before giving
-up, mirroring `Registry::register_participant`'s sweep-and-retry on a
-full registry.
-
-An exhausted wait is **not** permission to proceed. `CLAIM_SETTLE_SPINS`
-bounds how long a claimant waits on a lower-index key that has not been
-published, but on timeout it backs out and retries rather than going
-`Active`: a claimant that was merely slow will publish the same key
-afterwards, and treating the timeout as success would leave two entries
-owning one key. Refusing is the correct trade -- the claim is
-unavailable, not wrong.
-
-One residual window remains, and it is the registry's: a process killed
-between a state CAS and its identity store leaves an entry nothing can
-attribute. `sweep_stale()` deliberately skips those -- they are
-indistinguishable from a live transition still in progress -- so such an
-entry leaks until the region is unlinked, and blocks its key. The window
-is two stores wide.
+`declare()` runs entirely under the board lock: it scans for an `Active`
+entry holding the key (takeover), then claims the first `Free` entry. Finding
+none in the first pass is therefore a proof, not a snapshot. If the board is
+full it sweeps once and retries. A claimant that dies mid-claim leaves
+`Claiming`, which the next lock holder returns to `Free` (see
+[Recovery is total](#recovery-is-total)).
 
 ### Change notification
 
@@ -2464,17 +2250,11 @@ lock_token`, and every metadata operation runs under it: `declare`,
 The lock is board-wide rather than per-entry because the invariant it
 protects is board-wide. "No two entries hold the same key" spans the
 whole array, and no per-entry lock can enforce it: two claimants working
-on different entries exclude nothing between them. Both can scan, both
-can see nothing, and both can commit. Earlier designs tried to
-approximate a global lock with a downward scan and a back-off protocol;
-that scan is inherently asymmetric -- a claimant at a lower index never
-sees one already committed above it -- so duplicates survived. Scanning
-for the key and claiming a slot must be one indivisible step, which is
-what the board lock makes them.
+on different entries exclude nothing between them, so both can scan, see
+nothing, and commit.
 
 `declare` is a connect-time operation and `snapshot` a diagnostic one, so
-serializing them costs nothing that matters. What it buys is that pass 1
-finding no entry for a key is a *proof* rather than a snapshot.
+serializing them costs nothing that matters.
 
 ### The lock token
 
@@ -2505,12 +2285,8 @@ a thread that finds its own process's token simply waits.
 ### One way to hold it
 
 `BoardGuard` is the only way to take the lock, and it is `[[nodiscard]]`.
-That shape is not decoration: every lock defect found in review was the
-same mistake in a different place -- a fallible acquisition whose result
-was ignored, or a manual unlock skipped by an early exit. `snapshot()`
-managed both, reading unlocked when its budget expired and leaking the
-lock if building a row threw. The guard makes each a compile error or an
-unavoidable branch rather than something to re-check by eye.
+A fallible acquisition cannot be ignored, and no early exit or throw can skip
+the unlock.
 
 A leaked lock is worse than it sounds, because the lock outlives the
 process that dropped it. Leaking it and *dying* is harmless -- the token
@@ -2530,11 +2306,6 @@ bounds how long a destructor can stall, and a destructor that can hang
 the process on a wedged peer is not a shape worth keeping.
 `declare()`, `snapshot()` and `sweep_stale()` use a yield budget and
 report busy, so a caller that would rather fail than block can.
-
-One trap worth recording: every thread in a process computes the same
-token, so the lock must not treat "held by my own token" as re-entry.
-Doing so makes it unusable between threads of one process. Nothing nests,
-so a thread that meets its own process's token simply waits.
 
 ### The lock excludes metadata, not writers
 
@@ -2569,30 +2340,14 @@ labels every key with it and callers never repeat it. A standalone board
 takes the name at open time, mirroring `SharedRegion::create`'s
 `creator_name`.
 
-`Claiming` exists only to survive its claimant's death; it is what tells
-a recoverer the entry was mid-claim. A takeover or a release never leaves
-`Active` at all, which is why there is no `Reclaiming` state.
-
 ### Verifying it
 
-Reasoning about this by inspection failed repeatedly, each fix seeding
-the next defect, so the invariants are tested rather than argued.
-
-`tests/unit/blackboard-t.cc` carries a **crash-point matrix**: every
-store in every transition, fabricated as a death at that point would
-leave it, with the board lock marked as held by that dead process, then
-swept and checked against one postcondition -- terminal state, lock free
-again, no phantom `Active`, no identity on a `Free` entry, board still
-declarable, neighbours untouched. It also covers forged states no live
-actor can produce, because a corrupt peer can write them and each would
-otherwise wedge a key or leak a slot.
-
-The matrix models one actor dying. The cross-entry invariant needs two
-live actors, so a separate test runs many threads declaring a few keys
-repeatedly and asserts no key is ever held by two entries or granted to
-two writers. Run against a build without the board lock it reports up to
-three simultaneous owners of one key -- which is the defect it exists to
-catch.
+`tests/unit/blackboard-t.cc` carries a **crash-point matrix**: every store in
+every transition, fabricated as a death at that point would leave it, then
+swept and checked against one postcondition -- terminal state, lock free, no
+phantom `Active`, no identity on a `Free` entry, neighbours untouched. It also
+covers forged states only a corrupt peer can write. A separate test runs many
+threads declaring a few keys and asserts no key ever has two owners.
 
 ### Mechanism, not policy
 
@@ -2673,27 +2428,6 @@ competing for the same ring entry). In practice, the lock is held
 for two relaxed stores + one release store (~nanoseconds), so the
 64-retry budget is generous.
 
-### Slot leak window on publisher crash (Class B)
-
-If a publisher crashes between `treiber_pop` (slot allocated, refcount=0)
-and `refcount.store(max_subs)`, the slot has refcount=0 and is neither
-in the free stack nor referenced by any ring entry. No normal code
-path will ever touch it again -- but it is not lost:
-`reclaim_orphaned_slots()` walks the free stack for membership and
-reclaims any slot that is neither referenced nor on the stack,
-regardless of refcount. A fresh `SharedRegion::create` (full
-reinitialization) also recovers it.
-
-This is a bounded leak between GC passes: at most one slot per
-publisher crash in that specific window (a few instructions wide).
-
-**Operational guidance:** if your deployment involves frequent publisher
-crashes (e.g. during development, or in a watchdog-restart architecture),
-size the pool with enough headroom to absorb the expected number of
-orphans between `reclaim_orphaned_slots()` passes or region
-recreations. For a pool of 256 slots and a crash rate of one per
-hour, the leak is negligible.
-
 ### Pool and Ring Sizing
 
 The `pool_size` and `sub_ring_capacity` parameters interact:
@@ -2704,14 +2438,9 @@ The `pool_size` and `sub_ring_capacity` parameters interact:
   At a publish rate of R Hz, a ring of capacity C gives C/R seconds of
   tolerance before loss.
 
-- **`pool_size`** must be **more than** `sub_ring_capacity * max_subscribers`.
-  Each active subscriber can hold up to `sub_ring_capacity` slot
-  references (its entire ring window). Pool slots are only freed when
-  **all** subscribers have consumed or evicted them (refcount reaches 0).
-  With M slow subscribers each holding a full ring window, the pool
-  needs M * C slots to avoid starvation. If the pool is too small,
-  the publisher exhausts it and `allocate()` fails even when individual
-  subscribers have room.
+- **`pool_size`** must exceed `sub_ring_capacity`, plus one slot per publisher
+  mid-send and per `SampleView` held. Rings do not multiply it: every Live ring
+  references the same recent messages, so one slot serves all of them.
 
   Allocation happens before ring eviction. If every slot is held by a ring,
   the next allocation fails and cannot trigger eviction. Receiving does not
@@ -2719,10 +2448,12 @@ The `pool_size` and `sub_ring_capacity` parameters interact:
   subscriber with capacity 4 and a pool of 4, four sends exhaust the pool
   even if every message was received.
 
-**Sizing rule:** `pool_size > sub_ring_capacity * max_subscribers`
-(hard minimum: at least one slot must stay allocatable so eviction can
-start). In practice, add 2x headroom for bursty traffic:
-`pool_size = sub_ring_capacity * max_subscribers * 2`.
+**Sizing rule:** `pool_size = 2 * sub_ring_capacity`, plus the publishers and
+views above. The default ring of 64 with 16 idle subscribers holds 64 slots;
+with 8 publishers sending flat out, a pool of 96 never ran dry and one of 72
+did. Rings only stop sharing slots when one keeps old claims, after a crashed
+publisher or a teardown that timed out. To rule out exhaustion even then, use
+`sub_ring_capacity * max_subscribers`.
 
 The `sub_ring_capacity` is the primary tuning knob:
 

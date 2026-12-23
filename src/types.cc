@@ -66,12 +66,6 @@ namespace kickmsg
         return reinterpret_cast<SlotHeader*>(p + idx * geometry.slot_stride);
     }
 
-    SlotHeader* slot_at(void* pool_base, std::size_t slot_stride, uint32_t idx)
-    {
-        auto* p = static_cast<uint8_t*>(pool_base);
-        return reinterpret_cast<SlotHeader*>(p + idx * slot_stride);
-    }
-
     uint8_t* slot_data(SlotHeader* slot)
     {
         return reinterpret_cast<uint8_t*>(slot + 1);
@@ -117,17 +111,17 @@ namespace kickmsg
 
     bool entry_steal_and_skip(Entry& e, uint64_t pos, uint64_t observed)
     {
-        // CAS-own the sequence; a live writer that moves first wins.
-        uint64_t expected = observed;
-        if (not e.sequence.compare_exchange_strong(expected, seq_repair(pos),
-                std::memory_order_acquire, std::memory_order_relaxed))
-        {
-            return false;
-        }
-
         // Keep the slot claim; the next publisher or drainer releases its reference.
-        e.sequence.store(seq_skip(pos), std::memory_order_release);
-        return true;
+        return e.sequence.compare_exchange_strong(observed, seq_skip(pos),
+            std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+
+    void release_slot(std::atomic<uint64_t>& free_top, SlotHeader* slot, uint32_t slot_idx)
+    {
+        if (slot->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        {
+            treiber_push(free_top, slot, slot_idx);
+        }
     }
 
     void treiber_push(std::atomic<uint64_t>& top, SlotHeader* slot, uint32_t slot_idx)
@@ -145,17 +139,6 @@ namespace kickmsg
 
     uint32_t treiber_pop(std::atomic<uint64_t>& top, void* base, Geometry const& geometry)
     {
-        return treiber_pop(top, static_cast<uint8_t*>(base) + geometry.pool_offset, geometry.slot_stride, geometry.pool_size);
-    }
-
-    void treiber_push(std::atomic<uint64_t>& top, void* pool_base, std::size_t slot_stride, uint32_t slot_idx)
-    {
-        treiber_push(top, slot_at(pool_base, slot_stride, slot_idx), slot_idx);
-    }
-
-    uint32_t treiber_pop(std::atomic<uint64_t>& top, void* pool_base, std::size_t slot_stride,
-                         uint64_t pool_size)
-    {
         // Acquire: pairs with the release in push to see the pushed slot's next_free.
         uint64_t old_top = top.load(std::memory_order_acquire);
         while (true)
@@ -166,11 +149,11 @@ namespace kickmsg
                 return INVALID_SLOT;
             }
             // Bounds-check each shared free-list index before dereferencing it.
-            if (idx >= pool_size)
+            if (idx >= geometry.pool_size)
             {
                 return INVALID_SLOT;
             }
-            auto*    slot = slot_at(pool_base, slot_stride, idx);
+            auto*    slot = slot_at(base, geometry, idx);
             uint32_t next = slot->next_free.load(std::memory_order_relaxed);
             uint64_t new_top = tagged_pack(tagged_gen(old_top) + 1, next);
             // Acq_rel: release publishes the new top, acquire synchronizes with the last push.

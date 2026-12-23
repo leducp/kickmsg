@@ -395,7 +395,7 @@ namespace kickmsg
         }
 
         // True if the ring's recorded owner is provably gone. owner_pid == 0
-        // means unowned or a claim in progress -> not dead. Mirrors
+        // means unowned or a claim in progress -> not dead.
         bool ring_owner_dead(SubRingHeader const* ring)
         {
             // Acquire syncs with the subscriber's release-store of owner_pid,
