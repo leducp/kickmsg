@@ -325,6 +325,7 @@ def cmd_diagnose(args) -> int:
     print(f"locked_entries:  {h.locked_entries}")
     print(f"retired_rings:   {h.retired_rings}")
     print(f"draining_rings:  {h.draining_rings}")
+    print(f"dead_rings:      {h.dead_rings}")
     print(f"live_rings:      {h.live_rings}")
     print(f"schema_stuck:    {h.schema_stuck}")
     print()
@@ -335,7 +336,9 @@ def cmd_diagnose(args) -> int:
             flags.append("--locked")
         if h.retired_rings:
             flags.append("--retired")
-        print(f"suggested:       kickmsg repair {h.shm_name} {' '.join(flags)}")
+        if h.dead_rings:
+            flags.append("--dead")
+        print(f"suggested:       kickmsg repair --shm {h.shm_name} {' '.join(flags)}")
     if h.status == "healthy":
         return 0
     return 1
@@ -374,7 +377,7 @@ def _confirm_unsafe(unsafe_flags: list[str], assume_yes: bool) -> bool:
 
 def cmd_repair(args) -> int:
     target = _resolve_shm_name(args)
-    if not (args.locked or args.retired or args.reclaim):
+    if not (args.locked or args.dead or args.retired or args.reclaim):
         args.locked = True  # default: safe operation only
 
     unsafe = []
@@ -388,6 +391,9 @@ def cmd_repair(args) -> int:
     if args.locked:
         n = diag.repair_locked(target)
         print(f"--locked:   repaired {n} entries")
+    if args.dead:
+        n = diag.reclaim_dead(target)
+        print(f"--dead:     reclaimed {n} rings")
     if args.retired:
         n = diag.reset_retired(target)
         print(f"--retired:  reset {n} rings")
@@ -622,6 +628,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_region_target(sp)
     sp.add_argument("--locked",  action="store_true",
                     help="repair_locked_entries() — safe under live traffic")
+    sp.add_argument("--dead",    action="store_true",
+                    help="reclaim_dead_rings() - rings whose subscriber process is gone; "
+                         "safe under live traffic")
     sp.add_argument("--retired", action="store_true",
                     help="reset_retired_rings() — only after crashed publisher confirmed gone")
     sp.add_argument("--reclaim", action="store_true",

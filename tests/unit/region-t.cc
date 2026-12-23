@@ -14,6 +14,7 @@
 #ifndef _WIN32
     #include <fcntl.h>
     #include <sys/mman.h>
+    #include <sys/statvfs.h>
     #include <unistd.h>
 #else
     #include <malloc.h>   // _aligned_malloc / _aligned_free
@@ -117,6 +118,34 @@ TEST_F(RegionTest, CreateRejectsExistingWindowsMapping)
 #endif
 
 #ifndef _WIN32
+#if defined(__linux__)
+TEST(SharedMemoryTest, CreateThrowsWhenShmIsTooSmall)
+{
+    constexpr char const* NAME = "/kickmsg_test_enospc";
+    struct statvfs fs{};
+    ASSERT_EQ(::statvfs("/dev/shm", &fs), 0);
+    if (fs.f_blocks == 0)
+    {
+        GTEST_SKIP() << "/dev/shm has no size limit";
+    }
+    // Larger than the whole filesystem, so the kernel refuses before reserving a page.
+    std::size_t const size = (fs.f_blocks + 1) * fs.f_frsize;
+
+    kickmsg::SharedMemory memory;
+    try
+    {
+        memory.create(NAME, size);
+        FAIL() << "create() must not hand out memory /dev/shm cannot back";
+    }
+    catch (std::system_error const& e)
+    {
+        EXPECT_EQ(e.code().value(), ENOSPC);
+    }
+    EXPECT_FALSE(kickmsg::SharedMemory{}.try_open(NAME));
+    EXPECT_EQ(::shm_unlink(NAME), -1) << "a failed create() must not leave the name behind";
+}
+#endif
+
 TEST(SharedMemoryTest, TryOpenOnSizeZeroSegmentReturnsFalse)
 {
     // An object created before ftruncate has size zero; opening must retry.

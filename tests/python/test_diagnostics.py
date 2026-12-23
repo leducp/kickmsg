@@ -6,6 +6,9 @@ through the registry that backs `list_topics`.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 import kickmsg
@@ -327,3 +330,25 @@ def test_cli_resolve_shm_overrides_topic(kmsg_namespace):
         namespace = kmsg_namespace
 
     assert _resolve_shm_name(Args()) == "/raw_name"
+
+
+def test_dead_subscriber_is_diagnosed_and_repaired(shm_name, small_cfg, capsys):
+    from kickmsg.cli import main
+
+    region = kickmsg.SharedRegion.create(shm_name, kickmsg.ChannelType.PubSub, small_cfg, "test")
+    code = ("import os, sys, kickmsg; "
+            "s = kickmsg.Subscriber(kickmsg.SharedRegion.open(sys.argv[1])); os._exit(0)")
+    subprocess.run([sys.executable, "-c", code, shm_name], check=True)
+
+    health = diag.diagnose(shm_name)
+    assert health.dead_rings == 1
+    assert health.status == "crash residue"
+
+    assert main(["diagnose", "--shm", shm_name]) == 1
+    suggested = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("suggested:"))
+    argv = suggested.split("kickmsg ", 1)[1].split()
+    assert "--dead" in argv
+    assert main(argv) == 0
+
+    assert diag.diagnose(shm_name).status == "healthy"
+    assert region.stats().live_rings == 0

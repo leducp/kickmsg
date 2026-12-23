@@ -210,7 +210,7 @@ namespace kickmsg
 
         /// Topic-centric view of regions() and snapshot(): groups participants by
         /// shm_name and splits each group into producer/consumer and alive/stall
-        /// lists (alive checked via `process_exists()`).  A listed region without
+        /// lists (alive checked via `owner_is_dead()`, like sweep_stale()).  A listed region without
         /// participants has empty lists.  Results are sorted by shm_name.
         std::vector<TopicSummary> list_topics() const;
 

@@ -143,6 +143,9 @@ class HealthReport:
     def draining_rings(self) -> int: ...
 
     @property
+    def dead_rings(self) -> int: ...
+
+    @property
     def live_rings(self) -> int: ...
 
     @property
@@ -261,6 +264,11 @@ class SharedRegion:
     def repair_locked_entries(self) -> int: ...
 
     def reset_retired_rings(self) -> int: ...
+
+    def reclaim_dead_rings(self) -> int:
+        """
+        Free rings whose subscriber process is gone. Safe under live traffic. Returns the number reclaimed.
+        """
 
     def reclaim_orphaned_slots(self) -> int: ...
 

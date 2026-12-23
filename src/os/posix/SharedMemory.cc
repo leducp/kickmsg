@@ -88,11 +88,27 @@ namespace kickmsg
 
     void SharedMemory::map(std::size_t size)
     {
+#if defined(__linux__)
+        // Reserve the pages: writing to a sparse object raises SIGBUS once /dev/shm is full.
+        int rc = 0;
+        do
+        {
+            rc = ::posix_fallocate(fd_, 0, static_cast<off_t>(size));
+        }
+        while (rc == EINTR);
+#else
+        int rc = 0;
         if (::ftruncate(fd_, static_cast<off_t>(size)) < 0)
+        {
+            rc = errno;
+        }
+#endif
+        if (rc != 0)
         {
             ::close(fd_);
             fd_ = INVALID_SHM_HANDLE;
-            throw_system_error("SharedMemory: ftruncate()");
+            errno = rc;
+            throw_system_error("SharedMemory: cannot size the object");
         }
 
         address_ = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
@@ -109,7 +125,7 @@ namespace kickmsg
 
     bool SharedMemory::try_create(std::string const& name, std::size_t size)
     {
-        // Keep the fd and do the full setup (ftruncate + mmap) inline.
+        // Keep the fd and do the full setup (size + mmap) inline.
         // SharedRegion::create_or_open consumes the resulting mapping
         // directly -- there's no reason to close here and re-enter create(),
         // and the old round-trip pattern caused a subtle race on Darwin.
@@ -169,7 +185,7 @@ namespace kickmsg
         size_ = static_cast<std::size_t>(st.st_size);
         if (size_ == 0)
         {
-            // Creator reached shm_open(O_CREAT) but not ftruncate() yet.
+            // Creator reached shm_open(O_CREAT) but has not sized it yet.
             // mmap(., 0, .) would fail EINVAL; report not-ready so the
             // create_or_open / spin_open retry loops keep spinning.
             ::close(fd_);

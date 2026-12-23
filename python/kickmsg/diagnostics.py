@@ -113,6 +113,7 @@ class HealthSnapshot:
     locked_entries: int
     retired_rings: int
     draining_rings: int
+    dead_rings: int                # owner process is gone
     live_rings: int
     schema_stuck: bool
     status: str                    # "healthy" | "crash residue" | "schema wedged"
@@ -320,7 +321,7 @@ def diagnose(shm_name: str) -> HealthSnapshot:
     region = _open(shm_name)
     r = region.diagnose()
 
-    if r.locked_entries > 0 or r.retired_rings > 0:
+    if r.locked_entries > 0 or r.retired_rings > 0 or r.dead_rings > 0:
         status = "crash residue"
     elif r.schema_stuck:
         status = "schema wedged"
@@ -332,6 +333,7 @@ def diagnose(shm_name: str) -> HealthSnapshot:
         locked_entries=r.locked_entries,
         retired_rings=r.retired_rings,
         draining_rings=r.draining_rings,
+        dead_rings=r.dead_rings,
         live_rings=r.live_rings,
         schema_stuck=r.schema_stuck,
         status=status,
@@ -429,6 +431,11 @@ def reset_retired(shm_name: str) -> int:
     """Reset retired rings. Only safe after confirming the crashed
     publisher is gone."""
     return _open(shm_name).reset_retired_rings()
+
+
+def reclaim_dead(shm_name: str) -> int:
+    """Free rings whose subscriber process is gone. Safe under live traffic."""
+    return _open(shm_name).reclaim_dead_rings()
 
 
 def reclaim_orphaned(shm_name: str) -> int:
