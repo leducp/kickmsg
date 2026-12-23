@@ -31,7 +31,7 @@ For Python (also installs the `kickmsg` CLI):
 pip install kickmsg
 ```
 
-Pre-built wheels are published for CPython 3.10–3.12 on Linux x86_64 / aarch64
+Pre-built wheels are published for CPython 3.10 and newer on Linux x86_64 / aarch64
 (manylinux_2_28) and macOS 11+ (universal2).  On any other platform `pip` will
 fall back to a source build, which needs the [build prerequisites](#prerequisites).
 
@@ -150,12 +150,13 @@ kickmsg::Node  hmi("hmi", "demo");
 auto           view = hmi.blackboard("robot").observe("arm/state");
 
 uint32_t value = 0;
-auto     out   = view.read(value);          // out.status == blackboard::Ok
+auto     out   = view.read(value);          // out.ec is empty on success
 // out.updated_at_ns -> how old it is;  view.owner_alive() -> is the writer up?
 
 // Block until any key on the board changes, instead of polling.
+// wait() returns an error_code: empty on a change, timed_out otherwise.
 uint64_t seq = board.change_seq();
-if (board.wait(seq, 100ms)) { view.read(value); }
+if (not board.wait(seq, 100ms)) { view.read(value); }
 ```
 
 One declared writer per key; a key whose owner died keeps its last value and
@@ -168,10 +169,13 @@ can be taken over by a restarted writer.  See
 // Periodic health check (read-only, safe under live traffic)
 auto report = region.diagnose();
 // report.locked_entries, report.retired_rings,
-// report.draining_rings, report.live_rings
+// report.draining_rings, report.dead_rings, report.live_rings
 
 // Repair poisoned entries (safe under live traffic)
 region.repair_locked_entries();
+
+// Free rings whose subscriber process died (safe under live traffic)
+region.reclaim_dead_rings();
 
 // Reset retired rings (after confirming crashed publisher is gone)
 region.reset_retired_rings();
@@ -189,21 +193,22 @@ identically on Linux, macOS, and Windows — no `/dev/shm` filesystem
 walk required.
 
 ```bash
-kickmsg list                        # topic-centric enumeration
-kickmsg list -o name,pub,sub,stall  # ps-style column selection
-kickmsg info  <shm>                 # static header metadata
-kickmsg stats <shm>                 # runtime counters (write_pos / dropped / lost)
-kickmsg watch <shm>                 # top-like live view, msg/s rates (interactive; Ctrl-C to quit)
-kickmsg diagnose <shm>              # wraps SharedRegion::diagnose()
-kickmsg repair   <shm> [--locked]   # run repair primitives
-kickmsg schema <shm>                # focused schema descriptor view
-kickmsg schema --shm <shm> --blob   # raw schema blob to stdout
-kickmsg schema-diff <a> <b>         # field-by-field schema comparison
-kickmsg blackboard <name>           # key table: size, freshness, owner, liveness
-kickmsg blackboard-watch <name>     # top-like live view, updates/s per key
+kickmsg list                         # topic-centric enumeration
+kickmsg list -o topic,pub,sub,stall  # ps-style column selection
+kickmsg info <topic>                 # static header metadata
+kickmsg stats <topic>                # runtime counters (write_pos / dropped / lost)
+kickmsg watch <topic>                # top-like live view, msg/s rates
+kickmsg diagnose <topic>             # health check, suggests a repair command
+kickmsg repair <topic> [--locked] [--dead]  # safe under live traffic
+kickmsg schema <topic>               # schema descriptor
+kickmsg schema <topic> --blob        # raw schema blob to stdout
+kickmsg schema-diff <shm_a> <shm_b>  # field-by-field schema comparison
+kickmsg blackboard <name>            # key table: size, freshness, owner, liveness
+kickmsg blackboard-watch <name>      # top-like live view, updates/s per key
 ```
 
-All subcommands accept `--json` for scripting.
+Use `--shm <name>` instead of a topic to name a region directly. Every
+subcommand except `repair` and the two watches accepts `--json`.
 
 ### Programmatic use (GUIs, exporters)
 
@@ -213,7 +218,7 @@ The same data the CLI renders is available as typed dataclasses through
 ```python
 from kickmsg import diagnostics as diag
 
-for topic in diag.list_topics(namespace="kickmsg"):
+for topic in diag.list_topics(kmsg_namespace="kickmsg"):
     print(topic.shm_name, len(topic.producers), len(topic.consumers))
 
 stats = diag.stats("/kickmsg_telemetry")
@@ -241,34 +246,11 @@ for key in board.keys:
 
 ### Build
 
-The project's own scripts do the dependency install and the CMake configure
-together, which is the least error-prone route:
-
 ```bash
 scripts/configure.sh build --with=unit_tests   # record the option set
 scripts/setup_build.sh build                   # conan install + cmake configure
 cmake --build build
 ```
-
-By hand:
-
-```bash
-conan install conan/conanfile.py -of=build --build=missing -o unit_tests=True
-
-cmake -S . -B build \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH=build \
-    -DBUILD_UNIT_TESTS=ON \
-    -DBUILD_EXAMPLES=ON
-cmake --build build
-```
-
-**Re-run the `cmake -S . -B build` line every time you re-run `conan install`.**
-Skipping it reuses the existing CMake cache, which reports the dependency as
-found -- `Conan: Component target declared 'GTest::gtest'` -- while dropping
-its include paths, so the build fails with `gtest/gtest.h: No such file or
-directory` even though Conan just said `Already installed`. Deleting the build
-directory has the same effect.
 
 ```bash
 # Run the whole suite: unit, stress, crash, stall-repair, mp-stress,
@@ -313,6 +295,9 @@ target_link_libraries(my_app PRIVATE kickmsg)
 | `BUILD_EXAMPLES` | `OFF` | Build example programs |
 | `BUILD_BENCHMARKS` | `OFF` | Build benchmarks (requires Google Benchmark) |
 | `ENABLE_TSAN` | `OFF` | Enable ThreadSanitizer |
+| `ENABLE_ASAN` | `OFF` | Enable AddressSanitizer |
+| `ENABLE_UBSAN` | `OFF` | Enable UndefinedBehaviorSanitizer |
+| `ENABLE_WERROR` | `OFF` | Treat warnings as errors |
 
 ## Security
 

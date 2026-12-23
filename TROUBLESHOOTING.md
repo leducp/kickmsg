@@ -35,9 +35,17 @@ ls /dev/shm                  # Linux only — macOS/Windows aren't filesystem-vi
   rm /dev/shm/kickmsg_telemetry   # the leading '/' becomes a flat file name
   ```
 
-- On macOS / Windows: open the region and call `unlink()` from a small
-  helper. Listing/unlinking outside the process isn't possible because
-  the names aren't filesystem-visible.
+- On macOS, where segments are not filesystem-visible, ask the registry:
+
+  ```python
+  import kickmsg
+  registry = kickmsg.Registry.try_open("myapp")
+  for region in registry.regions():
+      registry.remove_region(region.shm_name)
+      kickmsg.unlink_shm(region.shm_name)
+  ```
+
+- On Windows a region disappears when its last handle closes.
 
 **Why this isn't automatic:** kickmsg deliberately does *not*
 `shm_unlink` on destruction — that would yank the region out from under
@@ -50,7 +58,7 @@ subscribers can't attach — a previous crash probably left ring entries
 or rings in a transitional state. Use the diagnose / repair flow.
 
 ```bash
-kickmsg diagnose /myapp_telemetry
+kickmsg diagnose --shm /myapp_telemetry
 ```
 
 The output names what to do next:
@@ -61,6 +69,7 @@ The output names what to do next:
 | `retired_rings`   | Ring stuck Free with `in_flight > 0`                 | `kickmsg repair --retired` *after* confirming the crashed publisher is gone |
 | `draining_rings`  | Subscriber tearing down — usually transient          | Wait. Persistent counts may indicate a stuck teardown. |
 | `schema_stuck`    | Schema claimant crashed mid-write                    | `region.reset_schema_claim()` *after* confirming the claimant is gone |
+| `dead_rings`      | Subscriber process died without releasing its ring   | `kickmsg repair --dead` (safe under live traffic)   |
 | `live_rings`      | Active subscribers                                   | Informational.                                      |
 
 `kickmsg repair` also accepts `--reclaim` for `reclaim_orphaned_slots()` —
@@ -68,16 +77,17 @@ leaked slots from publisher crashes between `allocate` and `publish`. It
 requires full quiescence (no live publishers, no outstanding `SampleView`)
 and is gated by a confirmation prompt; pass `-y` to skip.
 
-The same three primitives are exposed in C++:
+The same primitives are exposed in C++:
 
 ```cpp
 region.repair_locked_entries();   // safe under live traffic, idempotent
+region.reclaim_dead_rings();      // safe under live traffic
 region.reset_retired_rings();     // post-crash only, NOT safe under live traffic
 region.reclaim_orphaned_slots();  // requires full quiescence; reclaims leaked slots
 ```
 
-The safety asymmetry matters: `repair_locked_entries` can be wired into
-a periodic health check; the other two are operator-driven actions that
+The safety asymmetry matters: the first two can be wired into a periodic
+health check; the other two are operator-driven actions that
 require ruling out concurrent live writers / outstanding `SampleView`s.
 
 ## SHM name errors
@@ -97,18 +107,16 @@ kickmsg sanitizes user-supplied components to POSIX-portable form:
 - `[A-Za-z0-9._-]` passes through.
 - Everything else becomes `_`.
 
-So `imu/raw` and `imu.raw` end up at the same SHM region — this is
-deliberate. Pick one form per project and stick with it.
+So `imu/raw` and `imu.raw` map to the same SHM name. Opening one while the
+other exists throws `Identity mismatch on existing region`; pick one form
+per project.
 
-### `ENAMETOOLONG` / `EINVAL` on macOS
+### `ENAMETOOLONG`
 
-Darwin's POSIX SHM has a hard 31-byte limit on the full name including
-the leading `/` and the null terminator — about **29 visible
-characters** for `prefix + "_" + topic`. Long namespaces + long topics
-will silently work on Linux and explode on macOS.
-
-Keep names short, or shorten the namespace prefix in `Node(name,
-prefix)`.
+`Node` names are capped at 255 characters on Linux and 260 on Windows. On
+macOS, whose limit is 31 bytes, `Node` hashes them instead, so length never
+fails there but the names are unreadable: use `kickmsg list`. Names passed
+directly to `SharedRegion` are used as is and must fit the platform limit.
 
 ## Schema blob errors
 
@@ -126,20 +134,16 @@ prefix)`.
 
 ### `EACCES` opening `/dev/shm/...` on Linux
 
-POSIX SHM segments inherit the creator's UID and a mode derived from
-the creator's umask (kickmsg requests `0666`, masked by umask).
-Common causes:
-
-- A daemon created the segment as root; an unprivileged client can't
-  open it. Run the client with matching UID, or have the creator
-  loosen its umask before constructing the `SharedRegion`.
-- Container-vs-host UID drift. The segment was created by UID 1000
-  inside a container; on the host UID 1000 is somebody else.
+Segments are created with mode `0600`, so only the creating user can open
+them. Run every process as that user, or set `KICKMSG_SHM_MODE=0666` in every
+process that *creates* regions (the umask still applies). A container whose
+UID differs from the host's hits the same error.
 
 ### `ENOSPC` / "No space left on device" on Linux
 
 `/dev/shm` is a tmpfs with a fixed size cap (often half of RAM by
-default). Large `pool_size * max_payload_size` channels can exhaust it.
+default, 64 MB in Docker). Large `pool_size * max_payload_size` channels
+can exhaust it; creating the region then throws.
 Inspect with `df -h /dev/shm`. Remount larger if needed:
 
 ```bash
@@ -157,7 +161,6 @@ targets.
 
 ### macOS
 
-- POSIX SHM names are capped at ~29 visible chars (see above).
 - The Darwin futex backend uses private `__ulock_wait` / `__ulock_wake`
   APIs. ABI has been stable since 10.12 but they are not in any public
   header — TSAN / sanitizers may flag these calls.

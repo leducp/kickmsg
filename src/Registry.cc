@@ -630,7 +630,7 @@ namespace kickmsg
                 sum.kind         = p.kind;
             }
 
-            bool alive  = process_exists(p.pid);
+            bool alive  = not owner_is_dead(p.pid, p.pid_starttime);
             bool is_pub = (p.role == registry::Publisher  or p.role == registry::Both);
             bool is_sub = (p.role == registry::Subscriber or p.role == registry::Both);
 

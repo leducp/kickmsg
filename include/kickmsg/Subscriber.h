@@ -22,33 +22,6 @@ namespace kickmsg
             {
             }
 
-            ~SampleRef() = default;
-
-            SampleRef(SampleRef const&) = delete;
-            SampleRef& operator=(SampleRef const&) = delete;
-
-            SampleRef(SampleRef&& other) noexcept
-                : data_{other.data_}
-                , len_{other.len_}
-                , ring_pos_{other.ring_pos_}
-            {
-                other.data_ = nullptr;
-                other.len_  = 0;
-            }
-
-            SampleRef& operator=(SampleRef&& other) noexcept
-            {
-                if (this != &other)
-                {
-                    data_     = other.data_;
-                    len_      = other.len_;
-                    ring_pos_ = other.ring_pos_;
-                    other.data_ = nullptr;
-                    other.len_  = 0;
-                }
-                return *this;
-            }
-
             void const* data()     const { return data_; }
             std::size_t len()      const { return len_; }
             uint64_t    ring_pos() const { return ring_pos_; }
@@ -135,12 +108,7 @@ namespace kickmsg
             {
                 if (slot_idx_ != INVALID_SLOT)
                 {
-                    auto prev = slot_->refcount.fetch_sub(1,
-                                    std::memory_order_acq_rel);
-                    if (prev == 1)
-                    {
-                        treiber_push(header_->free_top, slot_, slot_idx_);
-                    }
+                    release_slot(header_->free_top, slot_, slot_idx_);
                     slot_idx_ = INVALID_SLOT;
                 }
             }
@@ -217,6 +185,10 @@ namespace kickmsg
         void release_ring();
         void drain_unconsumed(SubRingHeader* ring);
 
+        /// Count `count` positions as lost and step over them.
+        void skip_lost(SubRingHeader* ring, uint64_t count);
+        SampleRef copy(SampleView const& view);
+
         /// Non-consuming peek at the next position, mirroring try_receive's
         /// "come back later" test. Armed means nothing is claimed yet.
         Wait head_state(SubRingHeader* ring) const;
@@ -226,7 +198,6 @@ namespace kickmsg
         Header*              header_;
         Geometry             geometry_;
         uint32_t             ring_idx_;
-        uint64_t             start_pos_;
         uint64_t             read_pos_;
         uint64_t             lost_;
         uint64_t             drain_timeouts_{0};

@@ -49,7 +49,7 @@ namespace kickmsg
     //   00: committed, pos + 1
     //   01: skip marker, pos + 1; no payload, but the slot claim remains valid
     //   10: publisher lock at pos
-    //   11: repairer lock at pos
+    //   11: never written; read as locked
     //
     // Each position has one publisher. An unchanged lock across the grace
     // period can be stolen. Readers count skip markers as lost samples.
@@ -58,7 +58,6 @@ namespace kickmsg
 
     constexpr bool     seq_is_locked(uint64_t seq) { return (seq & SEQ_LOCK_BIT) != 0; }
     constexpr uint64_t seq_lock(uint64_t pos)      { return SEQ_LOCK_BIT | pos; }
-    constexpr uint64_t seq_repair(uint64_t pos)    { return SEQ_LOCK_BIT | SEQ_REPAIR_BIT | pos; }
     constexpr bool     seq_is_skip(uint64_t seq)
     {
         return (seq & (SEQ_LOCK_BIT | SEQ_REPAIR_BIT)) == SEQ_REPAIR_BIT;
@@ -468,22 +467,21 @@ namespace kickmsg
     void clear_owner(SubRingHeader* ring);
     Entry*         ring_entries(SubRingHeader* ring);
     SlotHeader*    slot_at(void* base, Geometry const& geometry, uint32_t idx);
-    SlotHeader*    slot_at(void* pool_base, std::size_t slot_stride, uint32_t idx);
     uint8_t*       slot_data(SlotHeader* slot);
     char*          header_creator_name(Header* h);
 
     uint64_t compute_config_hash(channel::Type type, channel::Config const& cfg);
 
-    /// CAS a stale observed sequence to a repair lock, then publish a skip at pos.
+    /// CAS a stale observed sequence straight to a skip marker at pos.
     /// Returns false if the sequence changed. Keeps Entry::meta and its reference
     /// for the next publisher or drainer to release.
     bool entry_steal_and_skip(Entry& e, uint64_t pos, uint64_t observed);
 
     void     treiber_push(std::atomic<uint64_t>& top, SlotHeader* slot, uint32_t slot_idx);
-    void     treiber_push(std::atomic<uint64_t>& top, void* pool_base, std::size_t slot_stride, uint32_t slot_idx);
-    uint32_t treiber_pop(std::atomic<uint64_t>& top, void* base, Geometry const& geometry);
+    /// Drop one reference; the last one returns the slot to the free stack.
+    void     release_slot(std::atomic<uint64_t>& free_top, SlotHeader* slot, uint32_t slot_idx);
     /// Return INVALID_SLOT if a shared free-list index is outside pool_size.
-    uint32_t treiber_pop(std::atomic<uint64_t>& top, void* pool_base, std::size_t slot_stride, uint64_t pool_size);
+    uint32_t treiber_pop(std::atomic<uint64_t>& top, void* base, Geometry const& geometry);
 
 }
 

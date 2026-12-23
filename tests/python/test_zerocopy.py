@@ -12,6 +12,8 @@ only as a dangling pointer into a recycled slot.
 
 from __future__ import annotations
 
+import io
+
 import pytest
 
 import kickmsg
@@ -240,3 +242,18 @@ def test_memoryview_pins_sampleview(shm_name, small_cfg):
     mv.release()
     gc.collect()
     assert region.stats().pool_free == ring_held
+
+
+def test_subscriber_view_refuses_writable_buffer_requests(shm_name, small_cfg):
+    region = kickmsg.SharedRegion.create(shm_name, kickmsg.ChannelType.PubSub, small_cfg, "test")
+    pub = kickmsg.Publisher(region)
+    sub = kickmsg.Subscriber(region)
+
+    pub.send(b"AAAA")
+    view = sub.try_receive_view()
+    with pytest.raises((TypeError, BufferError)):
+        io.BytesIO(b"ZZZZ").readinto(view)
+    assert bytes(memoryview(view)) == b"AAAA"
+
+    slot = pub.allocate()
+    assert io.BytesIO(b"ZZZZ").readinto(slot) == 4

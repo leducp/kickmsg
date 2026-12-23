@@ -5,6 +5,7 @@
 /// reservation validity: stop using writable views before publish() or the
 /// next allocate(). Do not use SampleView buffers after release().
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "kickmsg/Subscriber.h"
 #include "kickmsg/Hash.h"
 #include "kickmsg/os/Process.h"
+#include "kickmsg/os/Time.h"
 #include "kickmsg/types.h"
 
 namespace nb = nanobind;
@@ -60,7 +62,7 @@ namespace kickmsg
 namespace
 {
     // Py_buffer::obj keeps the SampleView and its mapping alive.
-    int sv_getbuffer(PyObject* self, Py_buffer* view, int /*flags*/) noexcept
+    int sv_getbuffer(PyObject* self, Py_buffer* view, int flags) noexcept
     {
         using SV = kickmsg::Subscriber::SampleView;
         auto* sv = nb::inst_ptr<SV>(nb::handle(self));
@@ -73,34 +75,17 @@ namespace
             return -1;
         }
 
-        view->buf        = const_cast<void*>(sv->data());
-        view->obj        = self;
-        Py_INCREF(self);
-        view->len        = static_cast<Py_ssize_t>(sv->len());
-        view->itemsize   = 1;
-        view->readonly   = 1;
-        view->ndim       = 1;
-        view->format     = nullptr;          // defaults to "B" (raw bytes)
-        view->shape      = &view->len;       // borrow: lives in the Py_buffer
-        view->strides    = &view->itemsize;
-        view->suboffsets = nullptr;
-        view->internal   = nullptr;
-        return 0;
-    }
-
-    void sv_releasebuffer(PyObject* /*self*/, Py_buffer* /*view*/) noexcept
-    {
-        // CPython decrefs view->obj; shape and strides use the Py_buffer storage.
+        return PyBuffer_FillInfo(view, self, const_cast<void*>(sv->data()),
+                                 static_cast<Py_ssize_t>(sv->len()), 1, flags);
     }
 
     PyType_Slot sv_slots[] = {
-        { Py_bf_getbuffer,     reinterpret_cast<void*>(sv_getbuffer)     },
-        { Py_bf_releasebuffer, reinterpret_cast<void*>(sv_releasebuffer) },
+        { Py_bf_getbuffer, reinterpret_cast<void*>(sv_getbuffer) },
         { 0, nullptr }
     };
 
     // Reject new buffer requests after publication or reservation replacement.
-    int as_getbuffer(PyObject* self, Py_buffer* view, int /*flags*/) noexcept
+    int as_getbuffer(PyObject* self, Py_buffer* view, int flags) noexcept
     {
         auto* slot = nb::inst_ptr<kickmsg::AllocatedSlot>(nb::handle(self));
 
@@ -123,30 +108,40 @@ namespace
             return -1;
         }
 
-        view->buf        = slot->data();
-        view->obj        = self;
-        Py_INCREF(self);
-        view->len        = static_cast<Py_ssize_t>(slot->max_size());
-        view->itemsize   = 1;
-        view->readonly   = 0;                // writable
-        view->ndim       = 1;
-        view->format     = nullptr;
-        view->shape      = &view->len;
-        view->strides    = &view->itemsize;
-        view->suboffsets = nullptr;
-        view->internal   = nullptr;
-        return 0;
-    }
-
-    void as_releasebuffer(PyObject* /*self*/, Py_buffer* /*view*/) noexcept
-    {
+        return PyBuffer_FillInfo(view, self, slot->data(),
+                                 static_cast<Py_ssize_t>(slot->max_size()), 0, flags);
     }
 
     PyType_Slot as_slots[] = {
-        { Py_bf_getbuffer,     reinterpret_cast<void*>(as_getbuffer)     },
-        { Py_bf_releasebuffer, reinterpret_cast<void*>(as_releasebuffer) },
+        { Py_bf_getbuffer, reinterpret_cast<void*>(as_getbuffer) },
         { 0, nullptr }
     };
+
+    /// Run `wait(budget)` without the GIL, in slices so Ctrl-C is not held off until `timeout`.
+    template <typename Wait>
+    auto interruptible_wait(kickmsg::nanoseconds timeout, Wait&& wait)
+    {
+        constexpr kickmsg::nanoseconds SLICE = std::chrono::milliseconds{100};
+        kickmsg::nanoseconds const start     = kickmsg::monotonic_ns();
+        kickmsg::nanoseconds       remaining = timeout;
+        while (true)
+        {
+            auto result = [&]
+            {
+                nb::gil_scoped_release release;
+                return wait(std::min(remaining, SLICE));
+            }();
+            remaining = timeout - kickmsg::elapsed_time(start);
+            if (result or remaining <= kickmsg::nanoseconds::zero())
+            {
+                return result;
+            }
+            if (PyErr_CheckSignals() != 0)
+            {
+                throw nb::python_error();
+            }
+        }
+    }
 
     // Convert SchemaInfo.name (fixed-size NUL-terminated char array) to string.
     std::string schema_name_str(kickmsg::SchemaInfo const& s)
@@ -342,6 +337,7 @@ namespace kickmsg
             .def_ro("locked_entries", &SharedRegion::HealthReport::locked_entries)
             .def_ro("retired_rings",  &SharedRegion::HealthReport::retired_rings)
             .def_ro("draining_rings", &SharedRegion::HealthReport::draining_rings)
+            .def_ro("dead_rings",     &SharedRegion::HealthReport::dead_rings)
             .def_ro("live_rings",     &SharedRegion::HealthReport::live_rings)
             .def_ro("schema_stuck",   &SharedRegion::HealthReport::schema_stuck)
             .def("__repr__", [](SharedRegion::HealthReport const& r)
@@ -349,6 +345,7 @@ namespace kickmsg
                 return "HealthReport(locked=" + std::to_string(r.locked_entries) +
                        ", retired=" + std::to_string(r.retired_rings) +
                        ", draining=" + std::to_string(r.draining_rings) +
+                       ", dead=" + std::to_string(r.dead_rings) +
                        ", live=" + std::to_string(r.live_rings) +
                        ", schema_stuck=" + (r.schema_stuck ? "True" : "False") + ")";
             });
@@ -459,6 +456,9 @@ namespace kickmsg
                  "Static header metadata: geometry, creator, version.")
             .def("repair_locked_entries", &SharedRegion::repair_locked_entries)
             .def("reset_retired_rings",   &SharedRegion::reset_retired_rings)
+            .def("reclaim_dead_rings",    &SharedRegion::reclaim_dead_rings,
+                 "Free rings whose subscriber process is gone. Safe under live "
+                 "traffic. Returns the number reclaimed.")
             .def("reclaim_orphaned_slots",&SharedRegion::reclaim_orphaned_slots)
             .def("unlink",        &SharedRegion::unlink)
             .def("__repr__", [](SharedRegion const& r)
@@ -762,11 +762,8 @@ namespace kickmsg
             .def("receive",
                 [](Subscriber& s, nanoseconds timeout) -> nb::object
                 {
-                    std::optional<Subscriber::SampleRef> sample;
-                    {
-                        nb::gil_scoped_release release;
-                        sample = s.receive(timeout);
-                    }
+                    auto sample = interruptible_wait(timeout,
+                        [&](nanoseconds budget) { return s.receive(budget); });
                     if (not sample.has_value())
                     {
                         return nb::none();
@@ -790,13 +787,8 @@ namespace kickmsg
                 [](Subscriber& s, nanoseconds timeout)
                     -> std::optional<Subscriber::SampleView>
                 {
-                    // Reacquire the GIL before converting the C++ result to Python.
-                    std::optional<Subscriber::SampleView> result;
-                    {
-                        nb::gil_scoped_release release;
-                        result = s.receive_view(timeout);
-                    }
-                    return result;
+                    return interruptible_wait(timeout,
+                        [&](nanoseconds budget) { return s.receive_view(budget); });
                 },
                 "timeout"_a,
                 nb::rv_policy::move,
@@ -972,13 +964,9 @@ namespace kickmsg
             .def("wait",
                 [](Blackboard& b, uint64_t last_seen, nanoseconds timeout)
                 {
-                    std::error_code ec;
-                    {
-                        nb::gil_scoped_release release;
-                        ec = b.wait(last_seen, timeout);
-                    }
                     // A timeout is an ordinary answer here, not a failure.
-                    return not ec;
+                    return interruptible_wait(timeout,
+                        [&](nanoseconds budget) { return not b.wait(last_seen, budget); });
                 },
                 "last_seen"_a, "timeout"_a,
                 "Block until change_seq differs from `last_seen`, or `timeout` "

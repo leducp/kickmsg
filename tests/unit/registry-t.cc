@@ -6,6 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "kickmsg/Naming.h"
 #include "kickmsg/Node.h"
 #include "kickmsg/Registry.h"
@@ -980,6 +985,30 @@ TEST_F(RegistryTest, ListTopicsBroadcastRoleBothInEveryLane)
     EXPECT_EQ(topics[0].producers[0].pid, topics[0].consumers[0].pid);
 }
 
+#ifndef _WIN32
+TEST_F(RegistryTest, ListTopicsReportsAnUnreapedOwnerAsStalled)
+{
+    pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0)
+    {
+        auto child = kickmsg::Registry::open_or_create(KMSG_NAMESPACE);
+        child.register_participant("/zombie", "/zombie", kickmsg::channel::PubSub,
+                                   kickmsg::registry::Pubsub, kickmsg::registry::Publisher, "zombie");
+        ::_exit(0);
+    }
+    siginfo_t info{};
+    ASSERT_EQ(::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT), 0);
+
+    auto topics = kickmsg::Registry::open_or_create(KMSG_NAMESPACE).list_topics();
+    ::waitpid(pid, nullptr, 0);
+
+    ASSERT_EQ(topics.size(), 1u);
+    EXPECT_EQ(topics[0].producers.size(), 0u);
+    EXPECT_EQ(topics[0].stall_producers.size(), 1u);
+}
+#endif
+
 TEST_F(RegistryTest, ListTopicsSortedByShmName)
 {
     kickmsg::channel::Config cfg;
@@ -1268,6 +1297,9 @@ TEST_F(RegistryTest, RemoveRegionDropsADuplicateRowLeftByACrash)
     for (std::size_t w = 0; w < std::size(rows[0].shm_name); ++w)
     {
         rows[2].shm_name[w].store(rows[0].shm_name[w].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    for (std::size_t w = 0; w < std::size(rows[0].topic_name); ++w)
+    {
         rows[2].topic_name[w].store(rows[0].topic_name[w].load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
     rows[2].state.store(kickmsg::registry::Active, std::memory_order_release);

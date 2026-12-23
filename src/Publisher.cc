@@ -436,11 +436,6 @@ namespace kickmsg
         {
             return;
         }
-        auto*    s    = slot_at(base_, geometry_, idx);
-        uint32_t prev = s->refcount.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev == 1)
-        {
-            treiber_push(header_->free_top, s, idx);
-        }
+        kickmsg::release_slot(header_->free_top, slot_at(base_, geometry_, idx), idx);
     }
 }

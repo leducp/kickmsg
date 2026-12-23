@@ -6,10 +6,22 @@ through the registry that backs `list_topics`.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 import kickmsg
 from kickmsg import diagnostics as diag
+
+
+def node_shm(namespace: str, suffix: str) -> str:
+    """The shm name Node gives a channel; macOS hashes it to fit PSHMNAMLEN."""
+    if sys.platform == "darwin":
+        def digest(part: str) -> str:
+            return f"{kickmsg.hash.fnv1a_64(part.encode()):016x}"
+        return ("/" + digest(namespace) + digest(suffix))[:30]
+    return f"/{namespace}_{suffix}"
 
 
 # ----------------------------------------------------------------------
@@ -31,7 +43,7 @@ def test_list_topics_aggregates_by_shm(kmsg_namespace, small_cfg):
     topics = diag.list_topics(kmsg_namespace)
     assert len(topics) == 1
     t = topics[0]
-    assert t.shm_name == f"/{kmsg_namespace}_telemetry"
+    assert t.shm_name == node_shm(kmsg_namespace, "telemetry")
     assert t.channel_type == "pubsub"
     assert len(t.producers) == 1
     assert len(t.consumers) == 1
@@ -42,11 +54,11 @@ def test_list_topics_aggregates_by_shm(kmsg_namespace, small_cfg):
 
     # Node destructors deregister — referenced to keep them alive above.
     del pub, sub, pub_node, sub_node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_telemetry")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "telemetry"))
 
 
 def test_region_stays_listed_after_its_last_node_exits(kmsg_namespace, small_cfg):
-    shm = f"/{kmsg_namespace}_idle"
+    shm = node_shm(kmsg_namespace, "idle")
     node = kickmsg.Node("leaver", namespace=kmsg_namespace)
     sub = node.subscribe_or_create("idle", small_cfg)
     del sub, node
@@ -82,7 +94,7 @@ def test_list_topics_broadcast_is_both_role(kmsg_namespace, small_cfg):
     assert t.producers[0].role == "both"
 
     del handle, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_broadcast_events")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "broadcast_events"))
 
 
 # ----------------------------------------------------------------------
@@ -98,7 +110,7 @@ def test_stats_reports_write_pos_after_publishes(kmsg_namespace, small_cfg):
     for _ in range(5):
         pub.send(b"x" * 16)
 
-    s = diag.stats(f"/{kmsg_namespace}_data")
+    s = diag.stats(node_shm(kmsg_namespace, "data"))
     assert s.live_rings == 1
     assert s.total_writes == 5
     assert s.total_drops == 0
@@ -108,7 +120,7 @@ def test_stats_reports_write_pos_after_publishes(kmsg_namespace, small_cfg):
     assert live_rings[0].write_pos == 5
 
     del pub, sub, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_data")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "data"))
 
 
 # ----------------------------------------------------------------------
@@ -120,13 +132,13 @@ def test_diagnose_healthy(kmsg_namespace, small_cfg):
     node = kickmsg.Node("healthy", namespace=kmsg_namespace)
     pub = node.advertise("topic", small_cfg)
 
-    h = diag.diagnose(f"/{kmsg_namespace}_topic")
+    h = diag.diagnose(node_shm(kmsg_namespace, "topic"))
     assert h.status == "healthy"
     assert h.locked_entries == 0
     assert h.retired_rings == 0
 
     del pub, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_topic")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "topic"))
 
 
 # ----------------------------------------------------------------------
@@ -138,12 +150,12 @@ def test_schema_unset_by_default(kmsg_namespace, small_cfg):
     node = kickmsg.Node("n", namespace=kmsg_namespace)
     pub = node.advertise("topic", small_cfg)
 
-    s = diag.schema(f"/{kmsg_namespace}_topic")
+    s = diag.schema(node_shm(kmsg_namespace, "topic"))
     assert s.state == "unset"
     assert s.name is None
 
     del pub, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_topic")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "topic"))
 
 
 def test_schema_set_after_claim(kmsg_namespace, small_cfg):
@@ -162,18 +174,18 @@ def test_schema_set_after_claim(kmsg_namespace, small_cfg):
     node = kickmsg.Node("n", namespace=kmsg_namespace)
     pub = node.advertise("topic", cfg)
 
-    s = diag.schema(f"/{kmsg_namespace}_topic")
+    s = diag.schema(node_shm(kmsg_namespace, "topic"))
     assert s.state == "set"
     assert s.name == "my/Type"
     assert s.version == 3
     assert s.identity == b"\x01" * 64
     assert s.blob_size == 4
     assert s.blob_hash == b"\x03" * 64
-    assert diag.schema_blob(f"/{kmsg_namespace}_topic") == b"blob"
-    assert diag.info(f"/{kmsg_namespace}_topic").geometry.schema_capacity == 16
+    assert diag.schema_blob(node_shm(kmsg_namespace, "topic")) == b"blob"
+    assert diag.info(node_shm(kmsg_namespace, "topic")).geometry.schema_capacity == 16
 
     del pub, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_topic")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "topic"))
 
 
 def test_schema_diff_detects_version_delta(kmsg_namespace, small_cfg):
@@ -208,8 +220,8 @@ def test_schema_diff_detects_version_delta(kmsg_namespace, small_cfg):
     pb = node.advertise("topic_b", cfg_b)
 
     d = diag.schema_diff(
-        f"/{kmsg_namespace}_topic_a",
-        f"/{kmsg_namespace}_topic_b",
+        node_shm(kmsg_namespace, "topic_a"),
+        node_shm(kmsg_namespace, "topic_b"),
     )
     assert not d.equal
     assert d.version
@@ -217,8 +229,8 @@ def test_schema_diff_detects_version_delta(kmsg_namespace, small_cfg):
     assert not d.layout
 
     del pa, pb, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_topic_a")
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_topic_b")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "topic_a"))
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "topic_b"))
 
 
 # ----------------------------------------------------------------------
@@ -250,7 +262,7 @@ def test_cli_list_shows_registered_topic(kmsg_namespace, small_cfg, capsys):
     assert "pubsub" in captured.out
 
     del pub, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}_cli_topic")
+    kickmsg.unlink_shm(node_shm(kmsg_namespace, "cli_topic"))
 
 
 @pytest.mark.parametrize("kind,setup,topic,expected_suffix", [
@@ -258,15 +270,15 @@ def test_cli_list_shows_registered_topic(kmsg_namespace, small_cfg, capsys):
     ("pubsub",
      lambda node, ns, cfg: node.advertise("reading", cfg),
      "/reading",
-     "_reading"),
+     "reading"),
     ("broadcast",
      lambda node, ns, cfg: node.join_broadcast("events", cfg),
      "/events",
-     "_broadcast_events"),
+     "broadcast_events"),
     ("mailbox",
      lambda node, ns, cfg: node.create_mailbox("reply", cfg),
      None,  # mailbox topic is /<owner>/<tag>, filled below from node name
-     "_resolver_mbx_reply"),
+     "resolver_mbx_reply"),
 ])
 def test_cli_resolves_topic_via_registry(kmsg_namespace, small_cfg,
                                          kind, setup, topic, expected_suffix):
@@ -290,13 +302,12 @@ def test_cli_resolves_topic_via_registry(kmsg_namespace, small_cfg,
         namespace = kmsg_namespace
     Args.topic = logical
 
+    expected = node_shm(kmsg_namespace, expected_suffix)
     resolved = _resolve_shm_name(Args())
-    assert resolved == f"/{kmsg_namespace}{expected_suffix}", (
-        f"{kind}: expected /{kmsg_namespace}{expected_suffix}, got {resolved}"
-    )
+    assert resolved == expected, f"{kind}: expected {expected}, got {resolved}"
 
     del handle, node
-    kickmsg.unlink_shm(f"/{kmsg_namespace}{expected_suffix}")
+    kickmsg.unlink_shm(expected)
 
 
 def test_cli_resolve_rejects_unknown_topic(kmsg_namespace):
@@ -327,3 +338,25 @@ def test_cli_resolve_shm_overrides_topic(kmsg_namespace):
         namespace = kmsg_namespace
 
     assert _resolve_shm_name(Args()) == "/raw_name"
+
+
+def test_dead_subscriber_is_diagnosed_and_repaired(shm_name, small_cfg, capsys):
+    from kickmsg.cli import main
+
+    region = kickmsg.SharedRegion.create(shm_name, kickmsg.ChannelType.PubSub, small_cfg, "test")
+    code = ("import os, sys, kickmsg; "
+            "s = kickmsg.Subscriber(kickmsg.SharedRegion.open(sys.argv[1])); os._exit(0)")
+    subprocess.run([sys.executable, "-c", code, shm_name], check=True)
+
+    health = diag.diagnose(shm_name)
+    assert health.dead_rings == 1
+    assert health.status == "crash residue"
+
+    assert main(["diagnose", "--shm", shm_name]) == 1
+    suggested = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("suggested:"))
+    argv = suggested.split("kickmsg ", 1)[1].split()
+    assert "--dead" in argv
+    assert main(argv) == 0
+
+    assert diag.diagnose(shm_name).status == "healthy"
+    assert region.stats().live_rings == 0
